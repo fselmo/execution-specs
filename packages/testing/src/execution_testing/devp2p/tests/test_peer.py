@@ -27,6 +27,11 @@ from ..protocol import (
     MessageCode,
 )
 from ..rlpx import RLPxSession
+from .stubs import (
+    UNDIALED_PEER_ARGUMENTS,
+    FailingSession,
+    RecordingSession,
+)
 
 LARGE_BODY_SIZE = 8 * 1024 * 1024
 """A body the size EIP-7934 allows a block to reach."""
@@ -86,14 +91,7 @@ class _StubChains:
 
 def _peer(**overrides: Any) -> MockPeer:
     """Return a peer that is never dialed for real."""
-    arguments: Dict[str, Any] = {
-        "host": "127.0.0.1",
-        "port": 30303,
-        "remote_public_key": b"\x00" * 64,
-        "private_key": b"\x01" * 32,
-        "network_id": 1,
-    }
-    return MockPeer(**(arguments | overrides))
+    return MockPeer(**(UNDIALED_PEER_ARGUMENTS | overrides))
 
 
 def _stub_peer(
@@ -106,27 +104,6 @@ def _stub_peer(
     return peer
 
 
-class _RecordingSession:
-    """A session that keeps what was written instead of sending it."""
-
-    def __init__(self) -> None:
-        """Start with nothing written."""
-        self.messages: List[Tuple[int, bytes]] = []
-
-    def write_message(self, code: int, payload: bytes) -> None:
-        """Record one message."""
-        self.messages.append((code, payload))
-
-
-class _FailingSession:
-    """A session whose socket dies on every write."""
-
-    def write_message(self, code: int, payload: bytes) -> None:
-        """Fail the way a closed socket fails `sendall`."""
-        del code, payload
-        raise OSError(32, "Broken pipe")
-
-
 def _serve(bodies: Dict[Hash, bytes], hashes: List[Hash]) -> int:
     """
     Ask a peer holding `bodies` for `hashes`; return how many it sent.
@@ -135,7 +112,7 @@ def _serve(bodies: Dict[Hash, bytes], hashes: List[Hash]) -> int:
     of megabytes would dominate the suite.
     """
     peer = _stub_peer(bodies)
-    session = _RecordingSession()
+    session = RecordingSession()
     peer._serve_bodies(cast(RLPxSession, session), 1, hashes)
 
     ((code, payload),) = session.messages
@@ -272,7 +249,7 @@ def _walk(
 
     An `int` origin names a block by number, a `bytes` origin by hash.
     """
-    session = _RecordingSession()
+    session = RecordingSession()
     request = BlockHeadersRequest(
         request_id=9,
         origin_hash=Hash(origin) if isinstance(origin, bytes) else None,
@@ -400,7 +377,7 @@ class TestHeaderRequests:
         assert served == [_hash_at(chain, number) for number in expected]
 
 
-class _HandoverSession(_RecordingSession):
+class _HandoverSession(RecordingSession):
     """A session during whose write the next test takes over the peer."""
 
     def __init__(self, handover: Callable[[], None]) -> None:
@@ -475,7 +452,7 @@ class TestServiceEvidence:
         service = SERVICES[kind]
         other = SERVICES["body" if kind == "header" else "header"]
         peer = service.held()
-        service.serve(peer, _RecordingSession())
+        service.serve(peer, RecordingSession())
         for attribute in (service.requests, service.served):
             assert getattr(peer.statistics, attribute) == 1
         assert getattr(peer.statistics, service.hashes) == {service.evidence}
@@ -488,7 +465,7 @@ class TestServiceEvidence:
         """The lifetime record survives the statistics of a chain switch."""
         service = SERVICES[kind]
         peer = service.held()
-        service.serve(peer, _RecordingSession())
+        service.serve(peer, RecordingSession())
         peer.set_chain(cast(Any, _StubChain()))
         assert getattr(peer.statistics, service.hashes) == set()
         assert getattr(peer, service.ever_served) == {service.evidence}
@@ -498,7 +475,7 @@ class TestServiceEvidence:
         service = SERVICES[kind]
         peer = service.held()
         with pytest.raises(OSError):
-            service.serve(peer, _FailingSession())
+            service.serve(peer, FailingSession())
         statistics = peer.statistics
         assert getattr(statistics, service.requests) == 1
         assert getattr(statistics, service.served) == 0
@@ -559,7 +536,7 @@ class TestChainSwitchDuringALookup:
 
         monkeypatch.setattr(old, "number_of", number_of_then_switch)
         asking = peer.statistics
-        peer._serve_bodies(cast(RLPxSession, _RecordingSession()), 1, [held])
+        peer._serve_bodies(cast(RLPxSession, RecordingSession()), 1, [held])
 
         assert peer._chains.current is new
         assert asking.body_hashes_served == {held}
@@ -641,7 +618,7 @@ def _request_bals(
     peer: MockPeer, hashes: List[bytes]
 ) -> Tuple[int, List[bytes]]:
     """Ask `peer` for the BALs of `hashes`; return the id and entries."""
-    session = _RecordingSession()
+    session = RecordingSession()
     payload = eth_rlp.encode([Uint(5), hashes])
     peer._handle(
         cast(RLPxSession, session), MessageCode.GET_BLOCK_ACCESS_LISTS, payload
@@ -693,7 +670,7 @@ class TestBalService:
         """No version serves receipts, even with BALs served."""
         peer = _bal_peer({}, serve=True)
         peer.protocol = ETH_PROTOCOLS[version]
-        session = _RecordingSession()
+        session = RecordingSession()
         offset = [] if version == 69 else [Uint(0)]
         payload = eth_rlp.encode([Uint(5), *offset, [_hash(1)]])
         peer._handle(

@@ -6,10 +6,12 @@ The wire shapes asserted here are taken from the devp2p specification
 `eth/protocols/eth/protocol.go`.
 """
 
-from typing import Any, Callable
+import sys
+from typing import Any, Callable, Dict, List, cast
 
 import ethereum_rlp as eth_rlp
 import pytest
+from ethereum_rlp.exceptions import EncodingError
 from ethereum_types.numeric import Uint
 
 from execution_testing.base_types import Hash
@@ -20,17 +22,32 @@ from ..protocol import (
     EthVersion,
     ForkId,
     ForkSchedule,
+    MessageCode,
     ProtocolError,
     Status,
+    TransactionAnnouncement,
     decode_get_block_access_lists,
     decode_get_block_bodies,
     decode_get_block_headers,
+    decode_get_pooled_transactions,
     decode_hello,
+    decode_new_pooled_transaction_hashes,
+    decode_pooled_transactions,
+    decode_transactions,
+    encode_get_pooled_transactions,
     encode_hello,
+    encode_list,
+    encode_new_pooled_transaction_hashes,
+    encode_pooled_transactions,
+    encode_transactions,
     fork_id,
     highest_common_eth_version,
+    is_legacy_transaction,
+    peek_request_id,
 )
 from .handshake_vectors import HELLO_WITH_EXTRA_ELEMENTS
+from .stubs import LEGACY_TRANSACTION as LEGACY
+from .stubs import TYPED_TRANSACTION as TYPED
 
 GETH_LIKE_CAPABILITIES = [
     ("eth", 69),
@@ -394,6 +411,203 @@ class TestBlockAccessLists:
             assert protocol.has_bals is (version >= 71)
 
 
+HASH_A = Hash(b"\xaa" * 32)
+HASH_B = Hash(b"\xbb" * 32)
+
+
+class TestTransactionGossip:
+    """The four transaction gossip messages, as `caps/eth.md` shapes them."""
+
+    def test_message_codes(self) -> None:
+        """The gossip messages sit at their eth protocol offsets."""
+        assert MessageCode.TRANSACTIONS == 0x12
+        assert MessageCode.NEW_POOLED_TRANSACTION_HASHES == 0x18
+        assert MessageCode.GET_POOLED_TRANSACTIONS == 0x19
+        assert MessageCode.POOLED_TRANSACTIONS == 0x1A
+
+    def test_transactions_round_trip(self) -> None:
+        """A legacy and a typed transaction keep their canonical bytes."""
+        payload = encode_transactions([LEGACY, TYPED])
+        assert payload == eth_rlp.encode([eth_rlp.decode(LEGACY), TYPED])
+        assert decode_transactions(payload) == [LEGACY, TYPED]
+
+    def test_announcement_round_trip(self) -> None:
+        """Types, sizes and hashes travel as three parallel lists."""
+        announcements = [
+            TransactionAnnouncement(transaction_type=0, size=110, hash=HASH_A),
+            TransactionAnnouncement(
+                transaction_type=6, size=70_000, hash=HASH_B
+            ),
+        ]
+        payload = encode_new_pooled_transaction_hashes(announcements)
+        assert payload == eth_rlp.encode(
+            [
+                b"\x00\x06",
+                [Uint(110), Uint(70_000)],
+                [bytes(HASH_A), bytes(HASH_B)],
+            ]
+        )
+        assert decode_new_pooled_transaction_hashes(payload) == announcements
+
+    def test_announcement_with_cell_mask(self) -> None:
+        """An eth/72 announcement carries a cell mask after the lists."""
+        payload = eth_rlp.encode(
+            [b"\x02\x06", [Uint(110), Uint(87)], [HASH_A, HASH_B], bytes(16)]
+        )
+        assert decode_new_pooled_transaction_hashes(payload) == [
+            TransactionAnnouncement(transaction_type=2, size=110, hash=HASH_A),
+            TransactionAnnouncement(transaction_type=6, size=87, hash=HASH_B),
+        ]
+
+    def test_get_pooled_transactions_round_trip(self) -> None:
+        """A request carries its identifier and the hashes asked for."""
+        payload = encode_get_pooled_transactions(9, [HASH_A, HASH_B])
+        assert payload == eth_rlp.encode(
+            [Uint(9), [bytes(HASH_A), bytes(HASH_B)]]
+        )
+        assert decode_get_pooled_transactions(payload) == (9, [HASH_A, HASH_B])
+
+    def test_pooled_transactions_round_trip(self) -> None:
+        """A response carries its identifier and the transactions."""
+        payload = encode_pooled_transactions(9, [TYPED, LEGACY])
+        assert payload == eth_rlp.encode(
+            [Uint(9), [TYPED, eth_rlp.decode(LEGACY)]]
+        )
+        assert decode_pooled_transactions(payload) == (9, [TYPED, LEGACY])
+
+    def test_a_multi_byte_request_id_is_big_endian(self) -> None:
+        """A response's identifier is a big-endian integer."""
+        payload = eth_rlp.encode([b"\x01\x02", [TYPED]])
+        assert decode_pooled_transactions(payload) == (0x0102, [TYPED])
+
+    @pytest.mark.parametrize(
+        "first_byte, legacy",
+        [
+            pytest.param(None, False, id="empty"),
+            pytest.param(0x7F, False, id="highest-type"),
+            pytest.param(0xBF, False, id="below-the-list-prefixes"),
+            pytest.param(0xC0, True, id="lowest-list-prefix"),
+            pytest.param(0xFF, True, id="highest-list-prefix"),
+        ],
+    )
+    def test_a_legacy_transaction_starts_with_a_list_prefix(
+        self, first_byte: int | None, legacy: bool
+    ) -> None:
+        """EIP-2718: an RLP list prefix, 0xc0 and up, is a legacy one."""
+        transaction = b"" if first_byte is None else bytes([first_byte, 1])
+        assert is_legacy_transaction(transaction) is legacy
+
+    @pytest.mark.parametrize("kind", [bytearray, memoryview])
+    def test_a_legacy_transaction_in_another_buffer_is_spliced(
+        self, kind: Callable[[bytes], Any]
+    ) -> None:
+        """A `bytearray` or `memoryview` is told apart by its first byte."""
+        assert is_legacy_transaction(kind(LEGACY)) is True
+        assert is_legacy_transaction(kind(TYPED)) is False
+        assert is_legacy_transaction(kind(b"")) is False
+        assert encode_transactions([kind(LEGACY), TYPED]) == eth_rlp.encode(
+            [eth_rlp.decode(LEGACY), TYPED]
+        )
+
+    def test_a_typed_transaction_in_a_bytearray_is_a_byte_string(self) -> None:
+        """It is encoded as the same bytes are."""
+        assert encode_transactions(
+            [cast(bytes, bytearray(TYPED))]
+        ) == eth_rlp.encode([TYPED])
+
+    def test_a_typed_transaction_in_a_memoryview_is_left_to_rlp(self) -> None:
+        """The RLP encoder takes no `memoryview`, and says so itself."""
+        with pytest.raises(EncodingError):
+            encode_transactions([cast(bytes, memoryview(TYPED))])
+
+    def test_an_empty_transaction_encodes_as_an_empty_string(self) -> None:
+        """
+        The encoders take any bytes: a served block may hold an invalid
+        transaction, and refusing it would end the serving loop.
+        """
+        assert encode_transactions([TYPED, b""]) == eth_rlp.encode(
+            [TYPED, b""]
+        )
+        assert encode_pooled_transactions(1, [b""]) == bytes.fromhex(
+            "c301c180"
+        )
+
+    @pytest.mark.parametrize("version", sorted(ETH_PROTOCOLS))
+    def test_only_eth72_announces_with_the_cell_mask(
+        self, version: EthVersion
+    ) -> None:
+        """From eth/72 an announcement ends with the all-zero mask."""
+        announcement = TransactionAnnouncement(
+            transaction_type=6, size=87, hash=HASH_A
+        )
+        expected: List[Any] = [b"\x06", [Uint(87)], [bytes(HASH_A)]]
+        if version >= 72:
+            expected.append(bytes(16))
+        payload = ETH_PROTOCOLS[version].encode_new_pooled_transaction_hashes(
+            [announcement]
+        )
+        assert payload == eth_rlp.encode(expected)
+
+    def test_a_cell_mask_round_trip(self) -> None:
+        """A mask with every bit set is carried whole, after the lists."""
+        announcements = [
+            TransactionAnnouncement(transaction_type=3, size=87, hash=HASH_A)
+        ]
+        payload = encode_new_pooled_transaction_hashes(
+            announcements, cell_mask=b"\xff" * 16
+        )
+        assert payload == eth_rlp.encode(
+            [b"\x03", [Uint(87)], [bytes(HASH_A)], b"\xff" * 16]
+        )
+        assert decode_new_pooled_transaction_hashes(payload) == announcements
+
+    @pytest.mark.parametrize(
+        "cell_mask",
+        [
+            pytest.param(b"", id="empty"),
+            pytest.param(bytes(15), id="15-bytes"),
+            pytest.param(bytes(17), id="17-bytes"),
+            pytest.param(bytearray(16), id="bytearray-of-16"),
+            pytest.param(memoryview(bytes(16)), id="memoryview-of-16"),
+            pytest.param([0] * 16, id="list-of-16"),
+            pytest.param((0,) * 16, id="tuple-of-16"),
+            pytest.param("0" * 16, id="str-of-16"),
+        ],
+    )
+    def test_only_16_bytes_are_encoded_as_a_cell_mask(
+        self, cell_mask: Any
+    ) -> None:
+        """The encoder writes nothing its decoder would refuse."""
+        with pytest.raises(ValueError, match="16 bytes"):
+            encode_new_pooled_transaction_hashes([], cell_mask=cell_mask)
+
+    @pytest.mark.parametrize(
+        "payload, request_id",
+        [
+            pytest.param(
+                eth_rlp.encode([b"\x01\x02", [b""]]), 0x0102, id="malformed"
+            ),
+            pytest.param(b"\xff", None, id="undecodable"),
+            pytest.param(eth_rlp.encode(b"\x07"), None, id="not-a-list"),
+            pytest.param(eth_rlp.encode([]), None, id="empty-list"),
+            pytest.param(eth_rlp.encode([[b"\x07"]]), None, id="list-id"),
+            pytest.param(
+                eth_rlp.encode([b"\x00\x07"]), None, id="leading-zero-id"
+            ),
+        ],
+    )
+    def test_the_request_id_of_a_malformed_reply(
+        self, payload: bytes, request_id: int | None
+    ) -> None:
+        """It is read when that much decodes, and never guessed."""
+        assert peek_request_id(payload) == request_id
+
+    def test_a_malformed_request_names_its_message(self) -> None:
+        """The error says which message could not be decoded."""
+        with pytest.raises(ProtocolError, match="GetPooledTransactions"):
+            decode_get_pooled_transactions(b"\xff")
+
+
 HASH_LIST_SHAPES = {
     "not-a-list": eth_rlp.encode(b"\x01" * 33),
     "one-element": eth_rlp.encode([Uint(1)]),
@@ -404,6 +618,7 @@ HASH_LIST_SHAPES = {
     "long-hash": eth_rlp.encode([Uint(1), [b"\x11" * 33]]),
     "short-hash": eth_rlp.encode([Uint(1), [b"\x11" * 32, b"\x11" * 3]]),
     "byte-string-hashes": eth_rlp.encode([Uint(1), b"\x03\x02"]),
+    "empty-string-hashes": eth_rlp.encode([Uint(1), b""]),
     "trailing-bytes": eth_rlp.encode([Uint(1), [b"\x11" * 32]]) + b"\x00",
 }
 """Shapes `decode_to` refuses for a `[request-id, [hash, ...]]` request."""
@@ -411,12 +626,45 @@ HASH_LIST_SHAPES = {
 HEADERS_QUERY = (Uint(1), Uint(1), b"", b"")
 """A well formed GetBlockHeaders query: origin 1, one header, forward."""
 
+MALFORMED_ANNOUNCEMENTS: Dict[str, List[Any]] = {
+    "two-lists": [b"\x06", [Uint(1)]],
+    "cell-mask-list": [b"\x06", [Uint(1)], [HASH_A], [bytes(16)]],
+    "cell-mask-list-of-16": [b"\x06", [Uint(1)], [HASH_A], [b""] * 16],
+    "cell-mask-short": [b"\x06", [Uint(1)], [HASH_A], bytes(15)],
+    "cell-mask-long": [b"\x06", [Uint(1)], [HASH_A], bytes(17)],
+    "cell-mask-empty": [b"\x06", [Uint(1)], [HASH_A], b""],
+    "five-items": [b"\x06", [Uint(1)], [HASH_A], bytes(16), b""],
+    "types-list": [[Uint(6)], [Uint(1)], [HASH_A]],
+    "extra-type": [b"\x06\x06", [Uint(1)], [HASH_A]],
+    "missing-size": [b"\x06", [], [HASH_A]],
+    "short-hash": [b"\x06", [Uint(1)], [b"\xaa" * 31]],
+    "size-leading-zero": [b"\x06", [b"\x00\x01"], [HASH_A]],
+    "size-list": [b"\x06", [[Uint(1)]], [HASH_A]],
+    "missing-hash": [b"\x06", [Uint(1)], []],
+    "extra-hash": [b"\x06", [Uint(1)], [HASH_A, HASH_B]],
+    "long-hash": [b"\x06", [Uint(1)], [b"\xaa" * 33]],
+    "hash-list-of-32": [b"\x06", [Uint(1)], [[b""] * 32]],
+    "sizes-not-a-list": [b"", b"", []],
+    "hashes-not-a-list": [b"", [], b""],
+}
+"""NewPooledTransactionHashes fields whose lists do not line up."""
+
+MALFORMED_POOLED_TRANSACTIONS: Dict[str, List[Any]] = {
+    "no-transactions": [Uint(1)],
+    "identifier-list": [[Uint(1)], [TYPED]],
+    "identifier-leading-zero": [b"\x00\x01", [TYPED]],
+    "transactions-not-a-list": [Uint(1), TYPED],
+    "three-elements": [Uint(1), [TYPED], b""],
+}
+"""PooledTransactions fields of the wrong shape."""
+
 MALFORMED_MESSAGES = [
     *(
         pytest.param(decode, payload, id=f"{name}-{shape}")
         for name, decode in (
             ("bodies", decode_get_block_bodies),
             ("bals", decode_get_block_access_lists),
+            ("get-pooled", decode_get_pooled_transactions),
         )
         for shape, payload in HASH_LIST_SHAPES.items()
     ),
@@ -474,11 +722,35 @@ MALFORMED_MESSAGES = [
             ),
         }.items()
     ),
+    *(
+        pytest.param(decode_transactions, payload, id=f"transactions-{name}")
+        for name, payload in {
+            "undecodable": b"\xff",
+            "not-a-list": eth_rlp.encode(b"\x01"),
+            "empty-typed-transaction": eth_rlp.encode([b""]),
+        }.items()
+    ),
+    *(
+        pytest.param(
+            decode_new_pooled_transaction_hashes,
+            eth_rlp.encode(fields),
+            id=f"announcement-{name}",
+        )
+        for name, fields in MALFORMED_ANNOUNCEMENTS.items()
+    ),
+    *(
+        pytest.param(
+            decode_pooled_transactions,
+            eth_rlp.encode(fields),
+            id=f"pooled-{name}",
+        )
+        for name, fields in MALFORMED_POOLED_TRANSACTIONS.items()
+    ),
 ]
 """
-Every request and Hello shape a decoder must refuse. GetBlockHeaders
-refuses what geth's decoder refuses: undecodable or trailing input, a
-non-canonical integer, or a `reverse` flag other than 0 or 1.
+Every message shape a decoder must refuse. GetBlockHeaders refuses what
+geth's decoder refuses: undecodable or trailing input, a non-canonical
+integer, or a `reverse` flag other than 0 or 1.
 """
 
 
@@ -492,6 +764,44 @@ class TestMalformedRequests:
         """The decoder raises `ProtocolError` rather than misread it."""
         with pytest.raises(ProtocolError):
             decode(payload)
+
+    @pytest.mark.parametrize(
+        "decode",
+        [
+            decode_get_block_bodies,
+            decode_get_block_access_lists,
+            decode_transactions,
+            decode_new_pooled_transaction_hashes,
+            decode_get_pooled_transactions,
+            decode_pooled_transactions,
+        ],
+    )
+    def test_no_depth_of_nesting_escapes_as_another_error(
+        self, decode: Callable[[bytes], Any]
+    ) -> None:
+        """
+        Lists nested past what the RLP library can recurse into, to
+        decode or to encode a legacy transaction again, are refused.
+        """
+        limit = sys.getrecursionlimit()
+        # Encoding fails from a shallower depth than decoding does; the
+        # step is small enough to land between the two.
+        step = limit // 16
+        nested = b"\xc0"
+        escaped = []
+        for depth in range(1, limit + 1):
+            nested = encode_list([nested])
+            if depth % step:
+                continue
+            try:
+                decode(nested)
+            except ProtocolError:
+                pass
+            except Exception as error:
+                # Named here, not raised: pytest takes minutes to render
+                # a traceback through thousands of nested lists.
+                escaped.append((depth, type(error).__name__))
+        assert escaped == []
 
     def test_requested_hashes_decode_as_hashes(self) -> None:
         """Requested hashes are block hashes from the decoder on."""
