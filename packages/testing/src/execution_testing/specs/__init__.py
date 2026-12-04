@@ -15,7 +15,14 @@ from .blockchain import (
     BlockchainTestSpec,
     Header,
 )
-from .mempool import MempoolTest, MempoolTestFiller, MempoolTestSpec
+from .mempool import (
+    AdvanceHead,
+    Expect,
+    MempoolTest,
+    MempoolTestFiller,
+    MempoolTestSpec,
+    Submit,
+)
 from .state import StateTest, StateTestFiller, StateTestSpec
 from .transaction import (
     TransactionTest,
@@ -44,7 +51,10 @@ __all__ = (
     "BlockchainTestSpec",
     "Block",
     "Header",
+    "AdvanceHead",
+    "Expect",
     "MempoolTest",
+    "Submit",
     "MempoolTestFiller",
     "MempoolTestSpec",
     "NoTraceErrors",

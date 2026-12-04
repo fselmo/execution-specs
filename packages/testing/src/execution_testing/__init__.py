@@ -47,6 +47,7 @@ from .forks import (
 )
 from .recipient_type import RecipientType
 from .specs import (
+    AdvanceHead,
     BaseTest,
     BenchmarkTest,
     BenchmarkTestFiller,
@@ -56,6 +57,7 @@ from .specs import (
     BlockchainTest,
     BlockchainTestFiller,
     BlockVerification,
+    Expect,
     Header,
     MempoolTest,
     MempoolTestFiller,
@@ -64,6 +66,7 @@ from .specs import (
     ReceiptStatusExpected,
     StateTest,
     StateTestFiller,
+    Submit,
     TransactionTest,
     TransactionTestFiller,
 )
@@ -237,7 +240,10 @@ __all__ = (
     "JumpLoopGenerator",
     "Macro",
     "Macros",
+    "AdvanceHead",
+    "Expect",
     "MempoolTest",
+    "Submit",
     "MempoolTestFiller",
     "MemoryVariable",
     "NetworkWrappedTransaction",
