@@ -47,12 +47,12 @@ A test of a rule that depends on other pooled transactions, or on a head that mo
 
 1. For a [`submit`](#-submit-listbytes) step, submit each transaction to the pool as a remote transaction, in order.
 2. For an [`advanceHead`](#-advancehead-fixtureadvancehead) step, make a block stamped `timestamp` that holds exactly `transactions`, in order, the new head, and let the pool process it. The transactions need not have been in the pool.
-3. For an [`expect`](#-expect-fixtureexpect) step, read the pool:
+3. For an [`expect`](#-expect-fixtureexpect) step, read the pool. As for a single transaction, the pool validates against the block after its head: after an `advanceHead`, that block is stamped 12 seconds after the new head's `timestamp`.
     - If a transaction in `pending` is not executable (pending), fail the test.
     - If a transaction in `notPending` is executable (pending), fail the test.
     - If more than `maxPending` of the transactions of an entry in `limits` are executable (pending), fail the test.
 
-A consumer that watches a running node instead reads "executable" as: the node announced the transaction to a peer and returns it when asked by hash. For such a consumer an absence is evidence only beside a presence, which is why every `expect` step that names a `notPending` transaction or a limit also names a `pending` one.
+A consumer that watches a running node instead reads "executable" as: the node announced the transaction to a peer and returns it when asked by hash. For such a consumer an absence is evidence only beside a presence, which is why every `expect` step that names a `notPending` transaction or a limit also names a `pending` one. A transaction that is `notPending` after a new head was either submitted after that head or named `pending` in an earlier step, so its earlier announcement is known to be old. A limit appears only before the first `advanceHead`.
 
 ## Structures
 

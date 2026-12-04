@@ -6,7 +6,11 @@ import pytest
 
 from execution_testing.base_types import Hash
 from execution_testing.exceptions import TransactionException
-from execution_testing.fixtures.mempool import FixtureExpect, FixtureStep
+from execution_testing.fixtures.mempool import (
+    FixtureExpect,
+    FixturePendingLimit,
+    FixtureStep,
+)
 from execution_testing.forks import Bogota
 from execution_testing.test_types import (
     EOA,
@@ -344,5 +348,73 @@ def test_a_fixture_step_is_one_action() -> None:
         FixtureStep(submit=[b"\x01"], expect=FixtureExpect(pending=[Hash(1)]))
     with pytest.raises(ValueError, match="needs a pending control"):
         FixtureExpect(not_pending=[Hash(1)])
+    with pytest.raises(ValueError, match="needs a pending control"):
+        FixtureExpect(
+            limits=[FixturePendingLimit(transactions=[Hash(1)], max_pending=0)]
+        )
     with pytest.raises(ValueError, match="names a transaction"):
         FixtureExpect()
+
+
+def test_a_limit_is_judged_before_any_head(spec: Any) -> None:
+    """After a head, a limit cannot tell an old announcement from a new."""
+    del spec
+    a, b, c = transaction(1), transaction(2), transaction(3)
+    with pytest.raises(AssertionError, match="before any new head"):
+        filled(
+            [
+                Submit(txs=[a, b, c]),
+                Expect(pending=[a, b, c]),
+                AdvanceHead(timestamp=HEAD + 12),
+                Expect(pending=[c], at_most=[(1, [a, b])]),
+            ]
+        )
+
+
+def test_a_submission_after_a_head_is_judged_after_it(spec: Any) -> None:
+    """It meets the blocks so far and the time of the last head."""
+    a, b, c, d = (transaction(key) for key in (1, 2, 3, 4))
+    late = [
+        Submit(txs=[a]),
+        Expect(pending=[a]),
+        AdvanceHead(timestamp=HEAD + 12, txs=[b]),
+        AdvanceHead(timestamp=HEAD + 100),
+        Submit(txs=[c]),
+    ]
+    steps = filled([*late, Expect(pending=[a, c])])
+    hc = hash_of(steps, 4, 0)
+    assert spec.alone == [hash_of(steps, 0, 0)]
+    (mined, asked, when) = spec.after[0]
+    assert (len(mined), asked, when) == (1, hc, HEAD + 112)
+    # Submitted after the first of two heads, gone after the second.
+    between = [
+        Submit(txs=[a]),
+        Expect(pending=[a]),
+        AdvanceHead(timestamp=HEAD + 12),
+        Submit(txs=[d]),
+        AdvanceHead(timestamp=HEAD + 24),
+    ]
+    with pytest.raises(AssertionError, match="expected pending before it"):
+        filled([*between, Expect(pending=[a], not_pending=[d])])
+    spec.invalid = {hc}
+    with pytest.raises(AssertionError, match="submitted after a new head"):
+        filled([*late, Expect(pending=[a])])
+
+
+def test_a_late_submission_may_be_expected_gone(spec: Any) -> None:
+    """Submitted after the last head, nothing announced it before."""
+    a, b = transaction(1), transaction(2)
+    stale = transaction(3, error=TransactionException.NONCE_MISMATCH_TOO_LOW)
+    steps = [
+        Submit(txs=[a]),
+        Expect(pending=[a]),
+        AdvanceHead(timestamp=HEAD + 12, txs=[b]),
+        Submit(txs=[stale]),
+        Expect(pending=[a], not_pending=[stale]),
+    ]
+    # The specification has to agree that it is invalid by then.
+    with pytest.raises(AssertionError, match="submitted after a new head"):
+        filled(steps)
+    spec.invalid = {spec.after[-1][1]}
+    expect = filled(steps)[-1].expect
+    assert expect is not None and expect.not_pending == [spec.after[-1][1]]
