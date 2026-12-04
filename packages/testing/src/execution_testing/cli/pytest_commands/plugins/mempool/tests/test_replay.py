@@ -273,11 +273,18 @@ def test_replay_hands_the_block_to_the_client(
     assert played.row["block_statuses"] == [1]
     # A block whose transaction failed changed nothing: no verdict.
     failed = tmp_path / "failed"
-    played = replay(failed, monkeypatch, steps, evict=[A], block_status=0)
-    assert (played.row["outcome"], played.end) == (
-        harness.BLOCK_FAILED,
-        "skip",
-    )
+    for number, status in enumerate((0, 2)):
+        played = replay(
+            failed / str(number),
+            monkeypatch,
+            steps,
+            evict=[A],
+            block_status=status,
+        )
+        assert (played.row["outcome"], played.end) == (
+            harness.BLOCK_FAILED,
+            "skip",
+        )
 
 
 MINED = [
