@@ -7,11 +7,13 @@ from execution_testing import (
     Address,
     Alloc,
     Bytecode,
+    Bytes,
     Expect,
     Frame,
     FrameFlag,
     FrameMode,
     FrameSignature,
+    FrameSignatureScheme,
     MempoolTestFiller,
     Op,
     Submit,
@@ -48,7 +50,11 @@ def call_of(
 
 def signature(signer: EOA) -> FrameSignature:
     """Return the signature entry `signer` signs the transaction with."""
-    return FrameSignature(signer=signer)
+    return FrameSignature(
+        scheme=FrameSignatureScheme.SECP256K1,
+        signer=Bytes(Address(signer)),
+        secret_key=signer.key,
+    )
 
 
 def frame_tx(
