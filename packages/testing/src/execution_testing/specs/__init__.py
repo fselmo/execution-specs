@@ -16,6 +16,7 @@ from .blockchain import (
     Header,
 )
 from .reorg import ReorgBlock, ReorgTest, ReorgTestFiller, ReorgTestSpec
+from .mempool import MempoolTest, MempoolTestFiller, MempoolTestSpec
 from .state import StateTest, StateTestFiller, StateTestSpec
 from .transaction import (
     TransactionTest,
@@ -44,6 +45,9 @@ __all__ = (
     "BlockchainTestSpec",
     "Block",
     "Header",
+    "MempoolTest",
+    "MempoolTestFiller",
+    "MempoolTestSpec",
     "NoTraceErrors",
     "OpcodeTarget",
     "ReceiptStatusExpected",
