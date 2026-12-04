@@ -1,14 +1,23 @@
 """Tests for RLPx framing between two sessions sharing secrets."""
 
+import copy
+import pickle
 import socket
-from typing import Iterator, Tuple, cast
+import threading
+from typing import Callable, Iterator, Tuple, cast
 
 import ethereum_rlp as eth_rlp
 import pytest
 from ethereum_types.numeric import Uint
 
 from ..keccak import keccak256
-from ..rlpx import MAX_FRAME_SIZE, RLPxError, RLPxSession, _recv_exactly
+from ..rlpx import (
+    MAX_FRAME_SIZE,
+    RLPxError,
+    RLPxSession,
+    UndecompressableMessageError,
+    _recv_exactly,
+)
 
 AES_SECRET = b"\x02" * 32
 MAC_SECRET = b"\x03" * 32
@@ -104,14 +113,74 @@ class TestFraming:
     def test_a_snappy_bomb_claim_is_refused_before_decompressing(
         self, sessions: Tuple[RLPxSession, RLPxSession]
     ) -> None:
-        """A payload claiming more than a frame may hold is refused."""
+        """
+        A payload claiming more than a frame may hold is refused, and
+        with a plain `RLPxError`, which ends the session.
+
+        It is not the recoverable `UndecompressableMessageError`: no
+        honest message is that large, and a caller reading past it (the
+        gossip peer does, for gossip codes) would keep a session with a
+        client that is not speaking the protocol.
+        """
         initiator, recipient = sessions
         recipient.enable_snappy()
         # A bare preamble claiming 32 MiB, sent uncompressed so it
         # arrives as is.
         initiator.write_message(0x10, bytes([0x80, 0x80, 0x80, 0x10]))
-        with pytest.raises(RLPxError, match="over the frame limit"):
+        with pytest.raises(RLPxError, match="over the frame limit") as refused:
             recipient.read_message()
+        assert type(refused.value) is RLPxError
+
+    @pytest.mark.parametrize(
+        "clone",
+        [
+            pytest.param(lambda e: pickle.loads(pickle.dumps(e)), id="pickle"),
+            pytest.param(copy.copy, id="copy"),
+        ],
+    )
+    def test_an_undecompressable_message_error_survives_a_copy(
+        self, clone: Callable[[Exception], Exception]
+    ) -> None:
+        """pytest-xdist pickles an exception to report it."""
+        error = UndecompressableMessageError(0x12, "bad")
+        cloned = clone(error)
+        assert type(cloned) is UndecompressableMessageError
+        assert cloned is not error
+        assert (cloned.code, cloned.reason) == (0x12, "bad")
+        assert str(cloned) == "invalid snappy payload in message 18: bad"
+
+    def test_the_start_of_a_frame_is_told_and_idle_reading_is_not(
+        self, raw_link: Tuple[socket.socket, RLPxSession]
+    ) -> None:
+        """
+        `on_frame_begin` is called once per frame, when its first bytes
+        are in and before the rest is, and never for a read that timed
+        out waiting for one.
+        """
+        raw, recipient = raw_link
+        begun = threading.Semaphore(0)
+        recipient.on_frame_begin = begun.release
+        recipient.set_timeout(0.01)
+        with pytest.raises(TimeoutError):
+            recipient.read_message()
+        assert not begun.acquire(blocking=False)
+
+        recipient.set_timeout(10.0)
+        frame = _initiator_frame(1, b"\xc0")
+        read: list = []
+        reader = threading.Thread(
+            target=lambda: read.append(recipient.read_message())
+        )
+        raw.sendall(frame[:40])
+        reader.start()
+        try:
+            assert begun.acquire(timeout=10.0)
+            assert read == []
+        finally:
+            raw.sendall(frame[40:])
+            reader.join(timeout=10.0)
+        assert read == [(1, b"\xc0")]
+        assert not begun.acquire(blocking=False)
 
     def test_a_code_beyond_one_byte_is_refused(
         self, sessions: Tuple[RLPxSession, RLPxSession]
