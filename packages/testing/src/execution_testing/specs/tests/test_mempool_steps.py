@@ -1,0 +1,348 @@
+"""Test what the fill makes of a mempool test written as steps."""
+
+from typing import Any, Callable, List, Set
+
+import pytest
+
+from execution_testing.base_types import Hash
+from execution_testing.exceptions import TransactionException
+from execution_testing.fixtures.mempool import FixtureExpect, FixtureStep
+from execution_testing.forks import Bogota
+from execution_testing.test_types import (
+    EOA,
+    Alloc,
+    Environment,
+    Transaction,
+)
+
+from ..mempool import AdvanceHead, Expect, MempoolTest, Submit
+
+HEAD = 988
+ENV = Environment(timestamp=HEAD + 12)
+
+
+def transaction(key: int, **fields: Any) -> Transaction:
+    """Return a transfer from an account of its own."""
+    return Transaction(
+        sender=EOA(key=key, nonce=0), to=0x10, gas_limit=21_000, **fields
+    )
+
+
+@pytest.fixture
+def spec(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """
+    Stand in for the execution specification: record what it is asked,
+    and reject after a new head the transactions named in `invalid`.
+    """
+    asked: Any = type("Asked", (), {})()
+    asked.alone = []
+    asked.after = []
+    asked.invalid = set()
+
+    def alone(self: Any, t8n: Any, tx: Any, *rest: Any) -> None:
+        del self, t8n, rest
+        asked.alone.append(tx.hash)
+
+    def after(
+        self: Any,
+        t8n: Any,
+        blocks: List[Any],
+        tx: Any,
+        fork: Any,
+        env: Any,
+        *_: Any,
+    ) -> bool:
+        del self, t8n, fork
+        asked.after.append(
+            ([b.hash for b in blocks], tx.hash, int(env.timestamp))
+        )
+        when = int(env.timestamp)
+        return tx.hash in asked.invalid or (tx.hash, when) in asked.invalid
+
+    monkeypatch.setattr(MempoolTest, "_check_against_spec", alone)
+    monkeypatch.setattr(MempoolTest, "_rejected_after", after)
+    return asked
+
+
+def filled(steps: List[Any]) -> List[FixtureStep]:
+    """Return the fixture's steps for a test made of `steps`."""
+    test = MempoolTest(fork=Bogota, pre=Alloc(), steps=steps, rules=["A_RULE"])
+    no_t8n: Any = None
+    return test._fixture_steps(no_t8n, Bogota, ENV, Alloc())
+
+
+def hash_of(steps: List[FixtureStep], step: int, index: int) -> Hash:
+    """Return the hash of a transaction a submit step of the fixture holds."""
+    submit = steps[step].submit
+    assert submit is not None
+    return submit[index].keccak256()
+
+
+def test_steps_are_written_as_given(spec: Any) -> None:
+    """Each step keeps its order, its transactions and its expectation."""
+    a, b, c, d = (transaction(key) for key in (1, 2, 3, 4))
+    steps = filled(
+        [
+            Submit(txs=[a, b, c]),
+            Expect(pending=[c], not_pending=[a], at_most=[(0, [b])]),
+            AdvanceHead(timestamp=HEAD + 12, txs=[d]),
+            Expect(pending=[c]),
+        ]
+    )
+    assert [
+        "submit" if s.submit else "head" if s.advance_head else "expect"
+        for s in steps
+    ] == ["submit", "expect", "head", "expect"]
+    ha, hb, hc = (hash_of(steps, 0, i) for i in range(3))
+    assert len({ha, hb, hc}) == 3 and spec.alone == [ha, hb, hc]
+    first = steps[1].expect
+    assert isinstance(first, FixtureExpect)
+    assert (first.pending, first.not_pending) == ([hc], [ha])
+    (limit,) = first.limits
+    assert (limit.transactions, int(limit.max_pending)) == ([hb], 0)
+    head = steps[2].advance_head
+    assert head is not None and int(head.timestamp) == HEAD + 12
+    assert len(head.transactions) == 1
+    last = steps[3].expect
+    assert last is not None and last.pending == [hc]
+
+
+def test_the_specification_is_asked_after_every_head(spec: Any) -> None:
+    """
+    After a head the specification judges each expectation: with every
+    block so far run first, in the block that follows the new head.
+    """
+    a, b, x, y = (transaction(key) for key in (1, 2, 3, 4))
+    steps = [
+        Submit(txs=[a, b]),
+        Expect(pending=[a, b]),
+        AdvanceHead(timestamp=HEAD + 12, txs=[x]),
+        Expect(pending=[a, b]),
+        AdvanceHead(timestamp=HEAD + 100, txs=[y]),
+        Expect(pending=[b], not_pending=[a]),
+    ]
+    with pytest.raises(AssertionError, match="still valid after the new head"):
+        filled(steps)
+    blocks = sorted({tuple(asked[0]) for asked in spec.after}, key=len)
+    assert [len(b) for b in blocks] == [1, 2]
+    assert {asked[2] for asked in spec.after} == {HEAD + 24, HEAD + 112}
+    # Said to be rejected, the same test fills.
+    spec.invalid = {(spec.after[-1][1], HEAD + 112)}
+    spec.after.clear()
+    assert len(filled(steps)) == 6
+
+
+def test_a_head_without_transactions_is_judged_too(spec: Any) -> None:
+    """Time alone can end a transaction: an empty head is still asked."""
+    a, b = transaction(1), transaction(2)
+    with pytest.raises(AssertionError, match="still valid after the new head"):
+        filled(
+            [
+                Submit(txs=[a, b]),
+                Expect(pending=[a, b]),
+                AdvanceHead(timestamp=HEAD + 500),
+                Expect(pending=[b], not_pending=[a]),
+            ]
+        )
+    assert {asked[2] for asked in spec.after} == {HEAD + 512}
+
+
+def test_a_pending_transaction_must_survive_the_head(spec: Any) -> None:
+    """A transaction the specification rejects cannot be expected pending."""
+    a, b = transaction(1), transaction(2)
+    steps = [
+        Submit(txs=[a, b]),
+        Expect(pending=[a, b]),
+        AdvanceHead(timestamp=HEAD + 12),
+        Expect(pending=[a, b]),
+    ]
+    filled(steps)
+    spec.invalid = {spec.after[0][1]}
+    with pytest.raises(AssertionError, match="invalid after the new head"):
+        filled(
+            [
+                Submit(txs=[a, b]),
+                Expect(pending=[a, b]),
+                AdvanceHead(timestamp=HEAD + 12),
+                Expect(pending=[a, b]),
+            ]
+        )
+
+
+def refused(build: Callable[[], List[Any]], message: str) -> None:
+    """Assert that the fill refuses the steps `build` returns."""
+    with pytest.raises((AssertionError, ValueError), match=message):
+        filled(build())
+
+
+def test_shapes_the_fill_refuses(spec: Any) -> None:
+    """A test no consumer could judge does not fill."""
+    del spec
+    a, b, c = transaction(1), transaction(2), transaction(3)
+    same = transaction(1)
+    cases: List[Any] = [
+        (lambda: [Submit(txs=[a]), Expect(pending=[b])], "no earlier step"),
+        (lambda: [Submit(txs=[a, a]), Expect(pending=[a])], "submitted once"),
+        (
+            lambda: [Submit(txs=[a, same]), Expect(pending=[a])],
+            "submitted once",
+        ),
+        (
+            lambda: [Submit(txs=[a]), Expect(not_pending=[a])],
+            "needs a pending control",
+        ),
+        (
+            lambda: [Submit(txs=[a, b]), Expect(at_most=[(0, [a])])],
+            "needs a pending control",
+        ),
+        (lambda: [Submit(txs=[a]), Expect()], "names a transaction"),
+        (
+            lambda: [Submit(txs=[a]), Expect(pending=[a]), Submit(txs=[b])],
+            "last step",
+        ),
+        (lambda: [Submit(txs=[])], "holds a transaction"),
+        (
+            lambda: [Submit(txs=[a]), Expect(pending=[a], not_pending=[a])],
+            "not both",
+        ),
+        (
+            lambda: [
+                Submit(txs=[a, b]),
+                Expect(pending=[a], at_most=[(0, [a, b])]),
+            ],
+            "not both",
+        ),
+        (
+            lambda: [
+                Submit(txs=[a, b, c]),
+                Expect(pending=[c], at_most=[(2, [a, b])]),
+            ],
+            "bounds nothing",
+        ),
+        (
+            lambda: [
+                Submit(txs=[a, b, c]),
+                Expect(pending=[c], at_most=[(-1, [a, b])]),
+            ],
+            "bounds nothing",
+        ),
+        (
+            lambda: [
+                Submit(txs=[a, b]),
+                AdvanceHead(timestamp=HEAD + 12, txs=[c]),
+                Expect(pending=[b], not_pending=[c]),
+            ],
+            "no earlier step",
+        ),
+        (
+            lambda: [
+                Submit(txs=[a, b]),
+                AdvanceHead(timestamp=HEAD + 12, txs=[a]),
+                Expect(pending=[a, b]),
+            ],
+            "no longer pending",
+        ),
+        (
+            lambda: [
+                Submit(txs=[a, b]),
+                AdvanceHead(timestamp=HEAD + 12),
+                Expect(pending=[b], not_pending=[a]),
+            ],
+            "expected pending before it",
+        ),
+        (
+            lambda: [
+                Submit(txs=[a]),
+                AdvanceHead(timestamp=HEAD),
+                Expect(pending=[a]),
+            ],
+            "stamped after",
+        ),
+        (
+            lambda: [
+                Submit(txs=[a]),
+                AdvanceHead(timestamp=HEAD + 24),
+                AdvanceHead(timestamp=HEAD + 12),
+                Expect(pending=[a]),
+            ],
+            "stamped after",
+        ),
+        (
+            lambda: [
+                Submit(txs=[a, b]),
+                AdvanceHead(timestamp=HEAD + 12, txs=[c]),
+                AdvanceHead(timestamp=HEAD + 24, txs=[c]),
+                Expect(pending=[a, b]),
+            ],
+            "in one block",
+        ),
+    ]
+    for build, message in cases:
+        refused(build, message)
+
+
+def test_a_pending_transaction_carries_no_error(spec: Any) -> None:
+    """A transaction said to be invalid cannot be expected pending."""
+    del spec
+    bad = transaction(1, error=TransactionException.NONCE_MISMATCH_TOO_HIGH)
+    refused(
+        lambda: [Submit(txs=[bad]), Expect(pending=[bad])], "must be valid"
+    )
+
+
+def test_a_mined_transaction_may_be_expected_gone(spec: Any) -> None:
+    """What a block took is gone, with nothing to ask the specification."""
+    a, b = transaction(1), transaction(2)
+    steps = filled(
+        [
+            Submit(txs=[a, b]),
+            Expect(pending=[a, b]),
+            AdvanceHead(timestamp=HEAD + 12, txs=[a]),
+            Expect(pending=[b], not_pending=[a]),
+        ]
+    )
+    assert len(steps) == 4
+    asked: Set[Hash] = {entry[1] for entry in spec.after}
+    assert asked == {hash_of(steps, 0, 1)}
+
+
+@pytest.mark.parametrize(
+    "kwargs,message",
+    [
+        (dict(), "give `tx` and `broadcast`, or `steps`"),
+        (dict(tx=transaction(1)), "give `tx` and `broadcast`, or `steps`"),
+        (
+            dict(tx=transaction(1), broadcast=True, steps=[Expect()]),
+            "`steps` replaces",
+        ),
+        (dict(broadcast=True, steps=[Expect()]), "`steps` replaces"),
+    ],
+)
+def test_a_test_is_one_transaction_or_steps(kwargs: Any, message: str) -> None:
+    """A test gives one transaction and its outcome, or steps, never both."""
+    with pytest.raises(ValueError, match=message):
+        MempoolTest(fork=Bogota, pre=Alloc(), rules=["A_RULE"], **kwargs)
+
+
+def test_a_test_with_steps_names_its_rules(spec: Any) -> None:
+    """Steps without a rule do not fill."""
+    del spec
+    a = transaction(1)
+    test = MempoolTest(
+        fork=Bogota, pre=Alloc(), steps=[Submit(txs=[a]), Expect(pending=[a])]
+    )
+    no_t8n: Any = None
+    with pytest.raises(AssertionError, match="names the rules"):
+        test._fixture_steps(no_t8n, Bogota, ENV, Alloc())
+
+
+def test_a_fixture_step_is_one_action() -> None:
+    """A consumer is not handed a step it cannot read."""
+    with pytest.raises(ValueError, match="exactly one action"):
+        FixtureStep()
+    with pytest.raises(ValueError, match="exactly one action"):
+        FixtureStep(submit=[b"\x01"], expect=FixtureExpect(pending=[Hash(1)]))
+    with pytest.raises(ValueError, match="needs a pending control"):
+        FixtureExpect(not_pending=[Hash(1)])
+    with pytest.raises(ValueError, match="names a transaction"):
+        FixtureExpect()
