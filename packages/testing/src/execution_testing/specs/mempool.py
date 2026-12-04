@@ -303,6 +303,7 @@ class MempoolTest(BaseTest):
         mined_ids: set[int] = set()
         heads = 0
         head_timestamp = int(env.timestamp) - HEAD_BLOCK_TIME
+        after = env
 
         def sign(tx: Transaction) -> Any:
             signed[id(tx)] = self._signed(tx, fork, env)
@@ -329,9 +330,19 @@ class MempoolTest(BaseTest):
                         "a transaction is submitted once: clients remember "
                         "the hashes they have seen"
                     )
-                    self._check_against_spec(
-                        t8n, sign(tx), fork, env, pre_alloc
-                    )
+                    if heads:
+                        # After a new head the transaction meets the state
+                        # and the time that head left.
+                        assert self._rejected_after(
+                            t8n, mined, sign(tx), fork, after, pre_alloc
+                        ) == (tx.error is not None), (
+                            "a transaction submitted after a new head is "
+                            "valid in the next block unless it has an error"
+                        )
+                    else:
+                        self._check_against_spec(
+                            t8n, sign(tx), fork, env, pre_alloc
+                        )
                     pooled[id(tx)] = heads
                 steps.append(
                     FixtureStep(
@@ -354,6 +365,7 @@ class MempoolTest(BaseTest):
                     mined.append(signed[id(tx)])
                 heads += 1
                 head_timestamp = step.timestamp
+                after = env.copy(timestamp=head_timestamp + HEAD_BLOCK_TIME)
                 steps.append(
                     FixtureStep(
                         advance_head=FixtureAdvanceHead(
@@ -383,6 +395,10 @@ class MempoolTest(BaseTest):
                     assert tx.error is None, (
                         "a transaction expected pending must be valid"
                     )
+                assert not (heads and step.at_most), (
+                    "a limit is judged before any new head: after one, "
+                    "name the transactions the head leaves pending"
+                )
                 for count, group in step.at_most:
                     assert 0 <= count < len(group), (
                         "a limit is at least zero and below the size of "
@@ -399,9 +415,6 @@ class MempoolTest(BaseTest):
                 if heads:
                     # After a new head, the execution specification says
                     # what the next block could still include.
-                    after = env.copy(
-                        timestamp=head_timestamp + HEAD_BLOCK_TIME
-                    )
                     for tx in step.pending:
                         assert not self._rejected_after(
                             t8n, mined, in_pool(tx), fork, after, pre_alloc
