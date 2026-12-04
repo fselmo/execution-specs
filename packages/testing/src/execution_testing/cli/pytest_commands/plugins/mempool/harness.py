@@ -1,0 +1,546 @@
+"""
+Drive one live client's transaction pool and watch it as a devp2p peer.
+
+Transactions go in over `eth_sendRawTransaction`, which returns once the
+pool has decided. What the pool decided is never read from that reply:
+it is read at an observing peer, as what the client announces to it and
+what the client returns when asked by hash.
+"""
+
+import os
+import time
+from dataclasses import dataclass
+from typing import (
+    Any,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
+
+from hive.client import Client, ClientType
+from hive.testing import HiveTest
+
+from execution_testing.base_types import Address, Bytes, Hash
+from execution_testing.devp2p.chain import Chain
+from execution_testing.devp2p.gossip import (
+    GossipPeer,
+    ObserverBlindError,
+    ObserverDeadError,
+    transaction_hash,
+)
+from execution_testing.devp2p.protocol import ForkSchedule, ProtocolError
+from execution_testing.fixtures.blockchain import (
+    FixtureHeader,
+    PayloadAttributes,
+)
+from execution_testing.forks import Fork
+from execution_testing.rpc import EngineRPC, EthRPC, TestingRPC
+from execution_testing.rpc.rpc_types import (
+    ForkchoiceState,
+    GetPayloadResponse,
+    JSONRPCError,
+    PayloadStatusEnum,
+)
+from execution_testing.test_types import (
+    EOA,
+    Account,
+    Alloc,
+    Frame,
+    FrameFlag,
+    FrameMode,
+    Transaction,
+)
+from execution_testing.vm import Op
+
+from ..execute.rpc.hive import (
+    build_client_files,
+    build_client_genesis_dict,
+    build_hive_environment,
+)
+
+CHAIN_ID = 1
+RPC_START_TIMEOUT = 90.0
+DIAL_TIMEOUT = 30.0
+TWIN_TIMEOUT = 8.0
+"""Seconds to wait for the eligible twin to reach the observer."""
+SETTLE = 2.0
+"""
+Seconds the observer keeps listening for the forbidden transaction after
+the twin was sighted. The slowest twin measured took 0.164 s.
+"""
+FETCH_TIMEOUT = 5.0
+METHOD_NOT_FOUND = -32601
+WARM_UP_WAIT = 2.0
+LANES = ("rpc", "peer")
+"""
+How a transaction is handed to the client: over
+`eth_sendRawTransaction`, or in full from a second devp2p peer.
+"""
+SENT_AS_PEER = "sent as a peer"
+"""Seconds to wait for each warm-up transaction to be announced."""
+
+ANNOUNCED_FORBIDDEN = "ANNOUNCED-FORBIDDEN"
+SERVED_FORBIDDEN = "SERVED-FORBIDDEN"
+BOTH_SILENT = "BOTH-SILENT"
+TWIN_UNSEEN = "TWIN-UNSEEN"
+INCONCLUSIVE = "INCONCLUSIVE"
+
+OVER_LIMIT = "OVER-LIMIT"
+POOL_EMPTIED = "POOL-EMPTIED"
+NOT_ADMITTED = "NOT-ADMITTED"
+INCLUDED = "INCLUDED"
+NEVER_ANNOUNCED = "NEVER-ANNOUNCED"
+
+FAILING = (
+    ANNOUNCED_FORBIDDEN,
+    SERVED_FORBIDDEN,
+    OVER_LIMIT,
+    TWIN_UNSEEN,
+    INCONCLUSIVE,
+)
+"""Outcomes of an `expect` step that fail its test."""
+
+OBSERVER_ERRORS = (ObserverDeadError, ObserverBlindError, ProtocolError)
+"""Raised when the observer cannot say what the client did."""
+
+
+class _GenesisHead:
+    """Stand in for `Chain.head` on a chain with no blocks."""
+
+    def __init__(self, genesis: FixtureHeader) -> None:
+        self.header = genesis
+        self.number = 0
+        self.block_hash = genesis.block_hash
+
+
+class GenesisChain(Chain):
+    """A chain whose head is its genesis."""
+
+    @property
+    def head(self) -> Any:
+        """Return the genesis as the head block."""
+        return _GenesisHead(self.genesis)
+
+
+WARM_UP_COUNT = 8
+WARM_UP_SINK = Address(0x9C01_0000_0000_0000_0000_0000_0000_0000_0000_0001)
+WARM_UP_KEY = 0x9C01 << 64
+
+
+def warm_up_transactions() -> Tuple[
+    List[Bytes], Dict[Address, Account | None]
+]:
+    """
+    Return eligible transactions of code-less senders, one per try, and
+    the accounts they need at genesis.
+    """
+    accounts: Dict[Address, Account | None] = {
+        WARM_UP_SINK: Account(nonce=1, code=Op.STOP)
+    }
+    transactions = []
+    for index in range(WARM_UP_COUNT):
+        sender = EOA(key=WARM_UP_KEY + index + 1, nonce=0)
+        accounts[Address(sender)] = Account(balance=10**18)
+        tx = Transaction(
+            sender=sender,
+            nonce=0,
+            frames=[
+                Frame(
+                    mode=FrameMode.VERIFY,
+                    flags=(
+                        FrameFlag.APPROVE_EXECUTION | FrameFlag.APPROVE_PAYMENT
+                    ),
+                    gas_limit=60_000,
+                    state_gas_limit=0,
+                ),
+                Frame(
+                    mode=FrameMode.SENDER,
+                    target=WARM_UP_SINK,
+                    gas_limit=50_000,
+                    state_gas_limit=0,
+                ),
+            ],
+            max_fee=10**17,
+            max_priority_fee_per_gas=2 * 10**9,
+        )
+        transactions.append(Bytes(tx.with_signature_and_sender().rlp()))
+    return transactions, accounts
+
+
+@dataclass
+class Submission:
+    """What `eth_sendRawTransaction` answered; evidence, not the verdict."""
+
+    hash: Hash
+    reply: Optional[str] = None
+    error: Optional[str] = None
+    """What the client answered when it refused the transaction."""
+    failed: Optional[str] = None
+    """Why the transaction never reached the client, if it did not."""
+    seconds: float = 0.0
+    lane: str = "rpc"
+
+
+@dataclass
+class Side:
+    """What was seen of one transaction."""
+
+    submission: Submission
+    announced: Optional[bool] = None
+    """Whether the client told the observer of it, in full or by hash."""
+    served: Optional[bool] = None
+    """Whether the client returned it when the observer asked by hash."""
+    sighted_after: Optional[float] = None
+
+
+AS_EXPECTED = "AS-EXPECTED"
+WRONG_BLOCK = "WRONG-BLOCK"
+"""The client did not build the block a fixture step asked for."""
+BLOCK_FAILED = "BLOCK-TX-FAILED"
+"""A transaction of a fixture step's block did not succeed."""
+
+
+def expect_outcome(
+    pending: Sequence[Side],
+    not_pending: Sequence[Side],
+    limits: Sequence[Tuple[int, Sequence[Side]]],
+    held_before: Sequence[Hash] = (),
+) -> str:
+    """
+    Name what was seen at one `expect` step of a fixture.
+
+    A side expected pending shows the observer could see; one expected
+    absent, or bounded by a limit, must not be held. `held_before` are
+    transactions an earlier step saw pending: their old announcements
+    say nothing now, so only what is served by hash counts for them.
+    """
+    sides = [
+        *pending,
+        *not_pending,
+        *(s for _, group in limits for s in group),
+    ]
+    if any(side.submission.failed for side in sides):
+        return INCONCLUSIVE
+
+    def announced(side: Side) -> bool:
+        return bool(side.announced) and side.submission.hash not in held_before
+
+    if any(announced(side) for side in not_pending):
+        return ANNOUNCED_FORBIDDEN
+    if any(side.served for side in not_pending):
+        return SERVED_FORBIDDEN
+    for most, group in limits:
+        if sum(1 for side in group if side.served) > most:
+            return OVER_LIMIT
+        if sum(1 for side in group if announced(side)) > most:
+            return OVER_LIMIT
+    for side in pending:
+        if side.served is None:
+            return INCONCLUSIVE
+        if side.submission.hash in held_before:
+            if not side.served:
+                return POOL_EMPTIED
+            continue
+        if side.served and side.announced:
+            continue
+        answer = side.submission
+        if answer.lane != "rpc":
+            return BOTH_SILENT
+        if answer.error is not None:
+            return NOT_ADMITTED
+        return TWIN_UNSEEN if answer.reply is not None else INCONCLUSIVE
+    return AS_EXPECTED
+
+
+class PoolClient:
+    """One started client, its RPCs and the peers that observed its pool."""
+
+    def __init__(
+        self,
+        hive_test: HiveTest,
+        client_type: ClientType,
+        fork: Fork,
+        alloc: Alloc,
+        genesis: FixtureHeader,
+        lane: str,
+    ) -> None:
+        """Start the client on `genesis`, make that its head, and dial."""
+        if lane not in LANES:
+            raise ValueError(f"lane is {lane!r}, not one of {LANES}")
+        self.lane = lane
+        self.sender: Optional[GossipPeer] = None
+        self.senders: List[GossipPeer] = []
+        self.fork = fork
+        self.genesis = genesis
+        self.chain = GenesisChain(genesis, [])
+        environment = build_hive_environment(fork, CHAIN_ID)
+        # hive client scripts default the network id to 1337.
+        environment["HIVE_NETWORK_ID"] = str(CHAIN_ID)
+        client = hive_test.start_client(
+            client_type=client_type,
+            environment=environment,
+            files=build_client_files(
+                build_client_genesis_dict(alloc, genesis)
+            ),
+        )
+        if client is None:
+            raise RuntimeError(f"hive could not start {client_type.name}")
+        self.client: Client = client
+        self.observer: Optional[GossipPeer] = None
+        self.observers: List[GossipPeer] = []
+        self.redials = 0
+        self.built_from_pool = False
+        try:
+            self.eth = EthRPC(f"http://{client.ip}:8545")
+            self.engine = EngineRPC(f"http://{client.ip}:8551")
+            self._await_genesis()
+            self._set_head(genesis.block_hash)
+            self.ensure_observer()
+        except BaseException:
+            self.close()
+            raise
+
+    def _await_genesis(self) -> None:
+        """Wait for the RPC and check the client runs our genesis."""
+        deadline = time.monotonic() + RPC_START_TIMEOUT
+        while True:
+            try:
+                block = self.eth.get_block_by_number(0)
+                assert block is not None
+                break
+            except Exception as error:
+                if time.monotonic() > deadline:
+                    raise RuntimeError(
+                        f"no RPC answer from the client: {error!r}"
+                    ) from error
+                time.sleep(0.1)
+        if Hash(block["hash"]) != self.genesis.block_hash:
+            raise RuntimeError(
+                f"the client's genesis is {block['hash']}, not "
+                f"{self.genesis.block_hash}"
+            )
+
+    def _set_head(self, block_hash: Hash) -> None:
+        """Make `block_hash` the head: a pool takes nothing without one."""
+        version = self.fork.engine_forkchoice_updated_version()
+        assert version is not None
+        response = self.engine.forkchoice_updated(
+            ForkchoiceState(head_block_hash=block_hash), None, version=version
+        )
+        status = response.payload_status.status
+        if status != PayloadStatusEnum.VALID:
+            raise RuntimeError(f"forkchoice update answered {status}")
+
+    def _dial(self) -> GossipPeer:
+        """Connect an observing peer and start its message loop."""
+        enode = self.client.enode()
+        peer = GossipPeer(
+            host=str(self.client.ip),
+            port=enode.port,
+            remote_public_key=bytes.fromhex(enode.id),
+            private_key=os.urandom(32),
+            network_id=CHAIN_ID,
+            # Every fork of the network is active at genesis.
+            fork_schedule=ForkSchedule(),
+        )
+        deadline = time.monotonic() + DIAL_TIMEOUT
+        while True:
+            try:
+                peer.connect(self.chain)
+                break
+            except Exception:
+                if time.monotonic() >= deadline:
+                    peer.close()
+                    raise
+                time.sleep(0.25)
+        try:
+            peer.start()
+        except BaseException:
+            peer.close()
+            raise
+        return peer
+
+    def ensure_observer(self) -> GossipPeer:
+        """
+        Return an observing peer, dialing a new one if the last died.
+
+        A dead one is closed and kept in `observers` with its records.
+        """
+        if self.observer is None or not self.observer.observing:
+            if self.observer is not None:
+                self.observer.close()
+                self.redials += 1
+            self.observer = self._dial()
+            self.observers.append(self.observer)
+        return self.observer
+
+    def sighted(self, wanted: Hash) -> bool:
+        """Whether any observer of this client was ever told of `wanted`."""
+        return any(
+            observer.sighting(wanted) is not None
+            for observer in self.observers
+        )
+
+    def warm_up(self, eligible: Sequence[Bytes]) -> Optional[int]:
+        """
+        Submit `eligible` one by one until the observer is told of one.
+
+        Return how many it took, or `None` if none was announced. A
+        client may not announce what it takes in the first seconds
+        after a peer connects (nethermind d087d9a2ac: about five), and
+        that must not be read as silence about a transaction.
+        """
+        observer = self.ensure_observer()
+        for count, raw in enumerate(eligible, start=1):
+            submission = self.submit(raw)
+            if observer.wait_for(submission.hash, WARM_UP_WAIT) is not None:
+                return count
+        return None
+
+    def ensure_sender(self) -> GossipPeer:
+        """
+        Return the peer transactions are sent from, dialing if needed.
+
+        It is never the observer: a client does not announce a
+        transaction to the peer it came from. A client may drop a
+        peer over what it sent; the dropped one is kept in `senders`.
+        """
+        if self.sender is None or not self.sender.observing:
+            if self.sender is not None:
+                self.sender.close()
+            self.sender = self._dial()
+            self.senders.append(self.sender)
+        return self.sender
+
+    def submit(self, raw: Bytes) -> Submission:
+        """
+        Hand `raw` to the client by this client's lane.
+
+        Record the RPC reply, the client's refusal, or why the send
+        failed. A peer gets no reply.
+        """
+        submission = Submission(hash=transaction_hash(raw), lane=self.lane)
+        started = time.monotonic()
+        try:
+            if self.lane == "peer":
+                try:
+                    self.ensure_sender().send_transactions([raw])
+                except OSError:
+                    # The client dropped the sender since it was
+                    # last looked at: send once more from a new one.
+                    self.ensure_sender().send_transactions([raw])
+                submission.reply = SENT_AS_PEER
+            else:
+                submission.reply = str(self.eth.send_raw_transaction(raw))
+        except Exception as error:
+            text = str(error).split(" Transaction RLP=")[0][:400]
+            if isinstance(error.__cause__, JSONRPCError):
+                submission.error = text
+            else:
+                submission.failed = text
+        submission.seconds = time.monotonic() - started
+        return submission
+
+    def advance_head(
+        self, timestamp: int, transactions: Optional[Sequence[Bytes]] = None
+    ) -> List[Hash]:
+        """
+        Have the client build a block stamped `timestamp` and make it
+        the head; return the hashes of the block's transactions.
+
+        The block is built from the pool through the Engine API, or
+        from exactly `transactions` through `testing_buildBlockV1` when
+        they are given, which leaves everything else pending. A client
+        without that method builds from the pool all the same;
+        `built_from_pool` says which it was.
+        """
+        head = self.eth.get_block_by_number("latest")
+        assert head is not None
+        fork = self.fork
+        slot_number = None
+        if fork.engine_payload_attribute_slot_number():
+            slot_number = int(head["slotNumber"], 16) + 1
+        attributes = PayloadAttributes.for_fork(
+            fork,
+            timestamp=timestamp,
+            target_gas_limit=int(head["gasLimit"], 16),
+            slot_number=slot_number,
+        )
+        new_version = fork.engine_new_payload_version()
+        assert new_version is not None
+        self.built_from_pool = transactions is None
+        if transactions is not None:
+            try:
+                with TestingRPC(f"http://{self.client.ip}:8545") as testing:
+                    built = testing.build_block(
+                        Hash(head["hash"]), attributes, list(transactions)
+                    )
+            except JSONRPCError as error:
+                if error.code != METHOD_NOT_FOUND:
+                    raise
+                # No testing namespace on this client: the block comes
+                # from the pool, and the caller must look at what is in it.
+                self.built_from_pool = True
+        if self.built_from_pool:
+            built = self._build_from_pool(Hash(head["hash"]), attributes)
+        payload = built.execution_payload
+        arguments: List[Any] = [payload]
+        if built.blobs_bundle is not None:
+            arguments.append(built.blobs_bundle.blob_versioned_hashes())
+        if attributes.parent_beacon_block_root is not None:
+            arguments.append(attributes.parent_beacon_block_root)
+        if built.execution_requests is not None:
+            arguments.append(built.execution_requests)
+        status = self.engine.new_payload(*arguments, version=new_version)
+        if status.status != PayloadStatusEnum.VALID:
+            raise RuntimeError(
+                f"the client called its own block {status.status}: "
+                f"{status.validation_error}"
+            )
+        self._set_head(payload.block_hash)
+        return [transaction_hash(bytes(tx)) for tx in payload.transactions]
+
+    def receipt_statuses(self, hashes: Sequence[Hash]) -> List[Optional[int]]:
+        """Return the receipt status of each transaction, if it has one."""
+        statuses: List[Optional[int]] = []
+        for tx_hash in hashes:
+            receipt = self.eth.get_transaction_receipt(tx_hash)
+            status = (receipt or {}).get("status")
+            statuses.append(None if status is None else int(status, 16))
+        return statuses
+
+    def _build_from_pool(
+        self, parent: Hash, attributes: PayloadAttributes
+    ) -> GetPayloadResponse:
+        """Build on `parent` with the Engine API's payload building."""
+        fcu_version = self.fork.engine_forkchoice_updated_version()
+        get_version = self.fork.engine_get_payload_version()
+        assert fcu_version and get_version
+        response = self.engine.forkchoice_updated(
+            ForkchoiceState(head_block_hash=parent),
+            attributes,
+            version=fcu_version,
+        )
+        if response.payload_id is None:
+            raise RuntimeError(
+                "no payload id: forkchoice update answered "
+                f"{response.payload_status.status}"
+            )
+        time.sleep(1.0)
+        return self.engine.get_payload(
+            response.payload_id, version=get_version
+        )
+
+    def close(self) -> None:
+        """Close the peers and stop the client."""
+        try:
+            try:
+                if self.sender is not None:
+                    self.sender.close()
+            finally:
+                if self.observer is not None:
+                    self.observer.close()
+        finally:
+            self.client.stop()
