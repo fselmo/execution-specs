@@ -53,3 +53,24 @@ class MempoolRule(StrEnum):
 
     DEPLOY_INSTALLS_CODE = "FRAME_TRANSACTION_DEPLOY_FRAME_INSTALLS_CODE"
     """A `deploy` frame installs non-empty code at `tx.sender`."""
+
+    CALL_TARGET = "FRAME_TRANSACTION_VALIDATION_PREFIX_CALL_TARGET"
+    """`CALL*` and `EXTCODE*` reach only existing contracts and precompiles."""
+
+    VERIFY_AFTER_PREFIX = "FRAME_TRANSACTION_VERIFY_FRAME_AFTER_PREFIX"
+    """No `VERIFY` frame follows the validation prefix."""
+
+    AFTER_PREFIX = "FRAME_TRANSACTION_AFTER_PREFIX_UNRESTRICTED"
+    """Frames after the validation prefix are not validated."""
+
+    PAYMASTER_LIMIT = "FRAME_TRANSACTION_NON_CANONICAL_PAYMASTER_LIMIT"
+    """A non-canonical paymaster backs a bounded number of transactions."""
+
+    PAYER_EXPOSURE = "FRAME_TRANSACTION_PAYER_EXPOSURE"
+    """Pending `max_fee` on one payer does not exceed its balance."""
+
+    EXPIRED = "FRAME_TRANSACTION_EXPIRED"
+    """A transaction past its deadline is dropped."""
+
+    REVALIDATION = "FRAME_TRANSACTION_REVALIDATION"
+    """A transaction a new head invalidates is evicted."""
