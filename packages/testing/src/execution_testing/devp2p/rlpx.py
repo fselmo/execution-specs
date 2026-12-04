@@ -13,7 +13,7 @@ import os
 import select
 import socket
 import threading
-from typing import Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import ethereum_rlp as eth_rlp
 from cryptography.hazmat.primitives.ciphers import (
@@ -53,6 +53,25 @@ _MAC_LENGTH = 16
 
 class RLPxError(Exception):
     """Raised when the transport cannot maintain a valid session."""
+
+
+class UndecompressableMessageError(RLPxError):
+    """
+    Raised for a message whose Snappy payload is invalid.
+
+    Its frame was read whole and authenticated, so the stream is still
+    in step and a caller that chooses to may read the next message.
+    """
+
+    def __init__(self, code: int, reason: str) -> None:
+        """Name the message `code` and why its payload was refused."""
+        super().__init__(f"invalid snappy payload in message {code}: {reason}")
+        self.code = code
+        self.reason = reason
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        """Rebuild from both arguments, so pickle and copy work."""
+        return type(self), (self.code, self.reason)
 
 
 def _xor(left: bytes, right: bytes) -> bytes:
@@ -147,6 +166,13 @@ class RLPxSession:
         self._snappy = False
         self._write_lock = threading.Lock()
         self._read_poll_timeout: float = FRAME_READ_TIMEOUT
+        self.on_frame_begin: Optional[Callable[[], None]] = None
+        """
+        Called by `read_message` when a frame has begun to arrive.
+
+        From then until `read_message` returns or raises, the reader is
+        inside one frame; a wait for one to begin is never reported.
+        """
 
     def enable_snappy(self) -> None:
         """Compress every later payload (see `P2P_VERSION`)."""
@@ -211,6 +237,8 @@ class RLPxSession:
         )
         if not ready:
             raise TimeoutError("no message within the read timeout")
+        if self.on_frame_begin is not None:
+            self.on_frame_begin()
         header_ciphertext = self._read_exactly(16)
         header_mac = self._read_exactly(_MAC_LENGTH)
         if self._ingress_mac.update_header(header_ciphertext) != header_mac:
@@ -245,9 +273,7 @@ class RLPxSession:
                     )
                 payload = decompress(payload)
             except SnappyError as error:
-                raise RLPxError(
-                    f"invalid snappy payload in message {code}: {error}"
-                ) from None
+                raise UndecompressableMessageError(code, str(error)) from None
         return code, payload
 
     def set_timeout(self, timeout: float) -> None:
