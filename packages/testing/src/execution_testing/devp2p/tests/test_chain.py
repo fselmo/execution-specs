@@ -164,6 +164,16 @@ class TestBodyShape:
         body = dataclasses.replace(block, withdrawals=None).body_rlp()
         assert len(_decoded_body(body)) == 2
 
+    def test_an_empty_transaction_is_served_as_it_stands(self) -> None:
+        """
+        A served block may be invalid; its body is encoded all the same,
+        an empty transaction as the RLP empty string.
+        """
+        block = dataclasses.replace(
+            _shanghai_head(), transactions=[Bytes(b"")], withdrawals=None
+        )
+        assert block.body_rlp() == bytes.fromhex("c3c180c0")
+
     @pytest.mark.parametrize(
         "with_withdrawals,expected",
         [

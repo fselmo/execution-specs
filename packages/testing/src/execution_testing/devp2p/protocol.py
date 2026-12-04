@@ -3,14 +3,17 @@ Message encoding for the devp2p base protocol and the eth capability.
 
 Only the subset a full syncing client asks of a serving peer is
 implemented: the base protocol handshake and liveness messages, the eth
-status exchange, and the header, body and range messages that carry
-chain data. Every other message is ignored.
+status exchange, the header, body and range messages that carry chain
+data, and the four messages of transaction gossip (Transactions,
+NewPooledTransactionHashes, GetPooledTransactions, PooledTransactions).
+A code with no codec here is left to the peer, which ignores it.
 """
 
 import zlib
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import (
+    Any,
     List,
     Mapping,
     NamedTuple,
@@ -53,10 +56,14 @@ class MessageCode(IntEnum):
     PING = 0x02
     PONG = 0x03
     STATUS = ETH_OFFSET + 0x00
+    TRANSACTIONS = ETH_OFFSET + 0x02
     GET_BLOCK_HEADERS = ETH_OFFSET + 0x03
     BLOCK_HEADERS = ETH_OFFSET + 0x04
     GET_BLOCK_BODIES = ETH_OFFSET + 0x05
     BLOCK_BODIES = ETH_OFFSET + 0x06
+    NEW_POOLED_TRANSACTION_HASHES = ETH_OFFSET + 0x08
+    GET_POOLED_TRANSACTIONS = ETH_OFFSET + 0x09
+    POOLED_TRANSACTIONS = ETH_OFFSET + 0x0A
     GET_RECEIPTS = ETH_OFFSET + 0x0F
     RECEIPTS = ETH_OFFSET + 0x10
     BLOCK_RANGE_UPDATE = ETH_OFFSET + 0x11
@@ -125,21 +132,39 @@ def encode_list(encoded_items: Sequence[bytes]) -> bytes:
     return bytes([0xF7 + len(length)]) + length + payload
 
 
-def encode_transactions(transactions: Sequence[bytes]) -> bytes:
+def is_legacy_transaction(transaction: bytes) -> bool:
     """
-    Encode a block's transactions as they appear in a block body.
+    Return whether `transaction` is a legacy one: an RLP list, where a
+    typed transaction starts with its type byte (EIP-2718).
+
+    Empty bytes are no list, so they count as typed: a served block may
+    hold anything, and its body is encoded as it stands.
+    """
+    return bool(transaction) and transaction[0] >= 0xC0
+
+
+def _transaction_items(transactions: Sequence[bytes]) -> List[bytes]:
+    """
+    Return each transaction as the RLP item a list of them holds.
 
     A legacy transaction is an RLP list and is spliced in unchanged; a
     typed transaction is an opaque byte string holding its type prefix
     and payload, and is encoded as such.
     """
-    items = []
-    for transaction in transactions:
-        if transaction and transaction[0] >= 0xC0:
-            items.append(transaction)
-        else:
-            items.append(eth_rlp.encode(transaction))
-    return encode_list(items)
+    return [
+        transaction
+        if is_legacy_transaction(transaction)
+        else eth_rlp.encode(transaction)
+        for transaction in transactions
+    ]
+
+
+def encode_transactions(transactions: Sequence[bytes]) -> bytes:
+    """
+    Encode a list of transactions, as a block body and a Transactions
+    message both carry it.
+    """
+    return encode_list(_transaction_items(transactions))
 
 
 @dataclass(frozen=True)
@@ -357,6 +382,23 @@ class EthProtocol:
     has_bals: bool
     """Whether the version has GetBlockAccessLists (eth/71, EIP-8159)."""
 
+    announces_cell_mask: bool
+    """Whether an announcement carries a cell mask (eth/72, EIP-8070)."""
+
+    def encode_new_pooled_transaction_hashes(
+        self, announcements: Sequence["TransactionAnnouncement"]
+    ) -> bytes:
+        """
+        Encode a NewPooledTransactionHashes message as this version does.
+
+        The cell mask is all zeros: none of the announced transactions
+        carries blobs.
+        """
+        return encode_new_pooled_transaction_hashes(
+            announcements,
+            cell_mask=EMPTY_CELL_MASK if self.announces_cell_mask else None,
+        )
+
     def encode_status(self, status: Status) -> bytes:
         """Encode the Status message (one eth/69 layout for every version)."""
         return eth_rlp.encode(
@@ -410,21 +452,25 @@ ETH_PROTOCOLS: Mapping[EthVersion, EthProtocol] = {
         version=EthVersion.ETH_69,
         receipts_request_has_offset=False,
         has_bals=False,
+        announces_cell_mask=False,
     ),
     EthVersion.ETH_70: EthProtocol(
         version=EthVersion.ETH_70,
         receipts_request_has_offset=True,
         has_bals=False,
+        announces_cell_mask=False,
     ),
     EthVersion.ETH_71: EthProtocol(
         version=EthVersion.ETH_71,
         receipts_request_has_offset=True,
         has_bals=True,
+        announces_cell_mask=False,
     ),
     EthVersion.ETH_72: EthProtocol(
         version=EthVersion.ETH_72,
         receipts_request_has_offset=True,
         has_bals=True,
+        announces_cell_mask=True,
     ),
 }
 """
@@ -433,7 +479,8 @@ Every eth capability version this peer implements, by version number.
 eth/70 (EIP-7975) changes only the receipts messages, which this peer
 answers with no receipts. eth/71 (EIP-8159) adds the BAL request pair (see
 `MockPeer._answer_bals`). eth/72 (EIP-8070) changes only mempool blob
-propagation, which this peer takes no part in.
+propagation, which this peer takes no part in beyond the cell mask of
+an announcement.
 """
 
 
@@ -515,6 +562,29 @@ def decode_get_block_headers(payload: bytes) -> BlockHeadersRequest:
     )
 
 
+def _decode_list(payload: bytes, message: str) -> Sequence[Any]:
+    """
+    Decode `payload` as an RLP list, or raise `ProtocolError`.
+
+    Lists nested deeper than the decoder can recurse are refused like
+    any other malformed input.
+    """
+    try:
+        decoded = eth_rlp.decode(payload)
+    except (DecodingError, RecursionError) as error:
+        raise ProtocolError(message) from error
+    if not isinstance(decoded, (list, tuple)):
+        raise ProtocolError(message)
+    return decoded
+
+
+def _decode_request_id(item: Any, message: str) -> int:
+    """Return the request identifier `item` holds as a canonical integer."""
+    if not isinstance(item, bytes) or item[:1] == b"\x00":
+        raise ProtocolError(message)
+    return int.from_bytes(item, "big")
+
+
 def _decode_hash_list_request(
     payload: bytes, name: str
 ) -> Tuple[int, List[Hash]]:
@@ -526,15 +596,10 @@ def _decode_hash_list_request(
     request.
     """
     message = f"malformed {name} message"
-    try:
-        decoded = eth_rlp.decode(payload)
-    except DecodingError as error:
-        raise ProtocolError(message) from error
-    if not isinstance(decoded, (list, tuple)) or len(decoded) != 2:
+    decoded = _decode_list(payload, message)
+    if len(decoded) != 2:
         raise ProtocolError(message)
     request_id, hashes = decoded
-    if not isinstance(request_id, bytes) or request_id[:1] == b"\x00":
-        raise ProtocolError(message)
     if not isinstance(hashes, (list, tuple)):
         raise ProtocolError(message)
     block_hashes = []
@@ -542,7 +607,7 @@ def _decode_hash_list_request(
         if not isinstance(block_hash, bytes) or len(block_hash) != 32:
             raise ProtocolError(message)
         block_hashes.append(Hash(block_hash))
-    return int.from_bytes(request_id, "big"), block_hashes
+    return _decode_request_id(request_id, message), block_hashes
 
 
 def decode_get_block_bodies(payload: bytes) -> Tuple[int, List[Hash]]:
@@ -559,4 +624,188 @@ def encode_response(request_id: int, encoded_items: Sequence[bytes]) -> bytes:
     """Encode a request identifier and a list of pre-encoded items."""
     return encode_list(
         [eth_rlp.encode(Uint(request_id)), encode_list(encoded_items)]
+    )
+
+
+@dataclass(frozen=True)
+class TransactionAnnouncement:
+    """One entry of a NewPooledTransactionHashes message."""
+
+    transaction_type: int
+    size: int
+    hash: Hash
+
+
+def _transaction_bytes(items: Sequence[Any], message: str) -> List[bytes]:
+    """
+    Return each transaction of a decoded list in its canonical bytes.
+
+    A typed transaction is a byte string and is returned as is; a legacy
+    transaction is an RLP list and is encoded again.
+    """
+    transactions = []
+    for item in items:
+        if isinstance(item, bytes):
+            if not item:
+                raise ProtocolError(message)
+            transactions.append(item)
+        else:
+            try:
+                transactions.append(eth_rlp.encode(item))
+            except RecursionError as error:
+                # Encoding recurses deeper than decoding does.
+                raise ProtocolError(message) from error
+    return transactions
+
+
+def decode_transactions(payload: bytes) -> List[bytes]:
+    """Decode a Transactions message into the transactions it carries."""
+    message = "malformed Transactions message"
+    return _transaction_bytes(_decode_list(payload, message), message)
+
+
+CELL_MASK_LENGTH = 16
+"""Bytes of the cell mask of an eth/72 announcement (EIP-8070)."""
+
+EMPTY_CELL_MASK = bytes(CELL_MASK_LENGTH)
+"""The cell mask of an announcement that offers no blob cells."""
+
+
+def encode_new_pooled_transaction_hashes(
+    announcements: Sequence[TransactionAnnouncement],
+    cell_mask: bytes | None = None,
+) -> bytes:
+    """
+    Encode a NewPooledTransactionHashes message.
+
+    Without `cell_mask` this is the three-list form of eth/69 to eth/71;
+    eth/72 appends the mask, see
+    `EthProtocol.encode_new_pooled_transaction_hashes`.
+    """
+    if cell_mask is None:
+        mask = []
+    elif isinstance(cell_mask, bytes) and len(cell_mask) == CELL_MASK_LENGTH:
+        mask = [eth_rlp.encode(cell_mask)]
+    else:
+        raise ValueError(
+            f"a cell mask is {CELL_MASK_LENGTH} bytes, not {cell_mask!r}"
+        )
+    return encode_list(
+        [
+            eth_rlp.encode(
+                bytes(entry.transaction_type for entry in announcements)
+            ),
+            encode_list(
+                [eth_rlp.encode(Uint(entry.size)) for entry in announcements]
+            ),
+            encode_list(
+                [eth_rlp.encode(bytes(entry.hash)) for entry in announcements]
+            ),
+            *mask,
+        ]
+    )
+
+
+def decode_new_pooled_transaction_hashes(
+    payload: bytes,
+) -> List[TransactionAnnouncement]:
+    """
+    Decode a NewPooledTransactionHashes message of any implemented version.
+
+    Both forms are accepted whatever version was negotiated: the three
+    lists alone, or followed by the 16-byte cell mask of eth/72
+    (EIP-8070), which is checked for its shape and dropped. That is
+    deliberate. This decoder serves an observer, and refusing a
+    well-formed announcement over its version would cost the observer
+    its view of what the client announced.
+    """
+    message = "malformed NewPooledTransactionHashes message"
+    decoded = _decode_list(payload, message)
+    if len(decoded) == 4:
+        cell_mask = decoded[3]
+        if (
+            not isinstance(cell_mask, bytes)
+            or len(cell_mask) != CELL_MASK_LENGTH
+        ):
+            raise ProtocolError(message)
+    elif len(decoded) != 3:
+        raise ProtocolError(message)
+    types, sizes, hashes = decoded[:3]
+    if (
+        not isinstance(types, bytes)
+        or not isinstance(sizes, (list, tuple))
+        or not isinstance(hashes, (list, tuple))
+        or not len(types) == len(sizes) == len(hashes)
+    ):
+        raise ProtocolError(message)
+    announcements = []
+    for transaction_type, size, transaction_hash in zip(
+        types, sizes, hashes, strict=True
+    ):
+        if (
+            not isinstance(size, bytes)
+            or size[:1] == b"\x00"
+            or not isinstance(transaction_hash, bytes)
+            or len(transaction_hash) != 32
+        ):
+            raise ProtocolError(message)
+        announcements.append(
+            TransactionAnnouncement(
+                transaction_type=transaction_type,
+                size=int.from_bytes(size, "big"),
+                hash=Hash(transaction_hash),
+            )
+        )
+    return announcements
+
+
+def encode_get_pooled_transactions(
+    request_id: int, hashes: Sequence[Hash]
+) -> bytes:
+    """Encode a GetPooledTransactions request."""
+    return encode_response(
+        request_id,
+        [
+            eth_rlp.encode(bytes(transaction_hash))
+            for transaction_hash in hashes
+        ],
+    )
+
+
+def decode_get_pooled_transactions(payload: bytes) -> Tuple[int, List[Hash]]:
+    """Decode a GetPooledTransactions request."""
+    return _decode_hash_list_request(payload, "GetPooledTransactions")
+
+
+def encode_pooled_transactions(
+    request_id: int, transactions: Sequence[bytes]
+) -> bytes:
+    """Encode a PooledTransactions response."""
+    return encode_response(request_id, _transaction_items(transactions))
+
+
+def peek_request_id(payload: bytes) -> int | None:
+    """
+    Return the request identifier a response starts with, if that much
+    of it decodes, so that a malformed reply can be tied to its request.
+    """
+    try:
+        decoded = _decode_list(payload, "")
+        return _decode_request_id(decoded[0], "") if decoded else None
+    except ProtocolError:
+        return None
+
+
+def decode_pooled_transactions(payload: bytes) -> Tuple[int, List[bytes]]:
+    """Decode a PooledTransactions response."""
+    message = "malformed PooledTransactions message"
+    decoded = _decode_list(payload, message)
+    if len(decoded) != 2:
+        raise ProtocolError(message)
+    request_id, transactions = decoded
+    if not isinstance(transactions, (list, tuple)):
+        raise ProtocolError(message)
+    return (
+        _decode_request_id(request_id, message),
+        _transaction_bytes(transactions, message),
     )
