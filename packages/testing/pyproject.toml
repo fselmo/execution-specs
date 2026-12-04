@@ -137,6 +137,7 @@ addopts = [
     "--ignore=src/execution_testing/cli/pytest_commands/plugins/consume/test_cache.py",
     "--ignore=src/execution_testing/cli/pytest_commands/plugins/consume/direct/",
     "--ignore=src/execution_testing/cli/pytest_commands/plugins/consume/simulators/",
+    "--ignore=src/execution_testing/cli/pytest_commands/plugins/mempool/test_pool.py",
 ]
 markers = [
     "pre_alloc_group: Custom marker for pre-allocation grouping",

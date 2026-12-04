@@ -1,0 +1,312 @@
+"""Test the replay of a fixture's steps against a scripted client."""
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Sequence
+
+import pytest
+
+from execution_testing.base_types import Bytes, Hash
+from execution_testing.devp2p.gossip import (
+    ObserverDeadError,
+    SessionEnd,
+    Sighting,
+    transaction_hash,
+)
+from execution_testing.fixtures.mempool import (
+    FixtureAdvanceHead,
+    FixtureExpect,
+    FixturePendingLimit,
+    FixtureStep,
+)
+
+from .. import harness, test_pool
+from ..harness import Submission
+from ..plugin import PoolReport
+
+A, B, C = (Bytes(b"\x06" + bytes([n]) * 40) for n in (1, 2, 3))
+H = {raw: transaction_hash(raw) for raw in (A, B, C)}
+
+
+class ScriptedObserver:
+    """An observer that sees what its `ScriptedClient` holds."""
+
+    def __init__(self, client: "ScriptedClient") -> None:
+        self.client = client
+        self.fetched: List[List[Hash]] = []
+
+    def _announced(self, wanted: Hash) -> bool:
+        raws = {transaction_hash(r): r for r in self.client.announced}
+        return wanted in raws
+
+    def wait_for(self, wanted: Hash, timeout: float) -> Optional[Sighting]:
+        """Return a sighting of `wanted` if the client announced it."""
+        del timeout
+        if self.client.dead:
+            raise ObserverDeadError(SessionEnd("closed", 0.0))
+        return self.sighting(wanted)
+
+    def sighting(self, wanted: Hash) -> Optional[Sighting]:
+        """Return a sighting of `wanted` if the client announced it."""
+        return Sighting(True, 0.0) if self._announced(wanted) else None
+
+    def fetch(self, hashes: Sequence[Hash], timeout: float) -> List[bytes]:
+        """Return what the client holds of `hashes`, lagging if scripted."""
+        del timeout
+        self.fetched.append(list(hashes))
+        held = list(self.client.pool)
+        if self.client.lag > 0:
+            self.client.lag -= 1
+            held = list(self.client.pool_before_head)
+        elif self.client.blank > 0:
+            self.client.blank -= 1
+            held = []
+        return [raw for raw in held if transaction_hash(raw) in hashes]
+
+
+class ScriptedClient:
+    """A client whose pool follows a script."""
+
+    def __init__(self, **script: Any) -> None:
+        self.refuse: List[Bytes] = script.get("refuse", [])
+        self.lose: List[Bytes] = script.get("lose", [])
+        self.silent: List[Bytes] = script.get("silent", [])
+        self.evict: List[Bytes] = script.get("evict", [])
+        self.lag: int = 0
+        self.lag_after_head: int = script.get("lag", 0)
+        self.blank: int = 0
+        self.blank_after_head: int = script.get("blank", 0)
+        self.wrong_block: bool = script.get("wrong_block", False)
+        self.block_status: Optional[int] = script.get("block_status", 1)
+        self.dead: bool = script.get("dead", False)
+        self.pool: List[Bytes] = []
+        self.pool_before_head: List[Bytes] = []
+        self.announced: List[Bytes] = []
+        self.advanced: List[Any] = []
+        self.built_from_pool = False
+        self.closed = False
+        self.observer = ScriptedObserver(self)
+
+    def ensure_observer(self) -> ScriptedObserver:
+        """Return the scripted observer."""
+        return self.observer
+
+    def submit(self, raw: Bytes) -> Submission:
+        """Take, refuse or lose `raw` as scripted."""
+        submission = Submission(transaction_hash(raw), lane="rpc")
+        if raw in self.lose:
+            submission.failed = "connection reset"
+        elif raw in self.refuse:
+            submission.error = "refused: policy"
+        else:
+            submission.reply = str(submission.hash)
+            self.pool.append(raw)
+            if raw not in self.silent:
+                self.announced.append(raw)
+        return submission
+
+    def advance_head(
+        self, timestamp: int, transactions: Sequence[Bytes]
+    ) -> List[Hash]:
+        """Evict what the script says the new head invalidates."""
+        self.advanced.append((timestamp, list(transactions)))
+        self.pool_before_head = list(self.pool)
+        self.pool = [raw for raw in self.pool if raw not in self.evict]
+        self.lag = self.lag_after_head
+        self.blank = self.blank_after_head
+        if self.wrong_block:
+            self.built_from_pool = True
+            return [transaction_hash(A)]
+        return [transaction_hash(raw) for raw in transactions]
+
+    def receipt_statuses(self, hashes: Sequence[Hash]) -> List[Optional[int]]:
+        """Return the scripted status for each transaction of a block."""
+        return [self.block_status for _ in hashes]
+
+    def close(self) -> None:
+        """Record the close."""
+        self.closed = True
+
+
+def expect(
+    pending: Sequence[Bytes] = (),
+    not_pending: Sequence[Bytes] = (),
+    limit: Optional[int] = None,
+    of: Sequence[Bytes] = (),
+) -> FixtureStep:
+    """Return an expect step over the hashes of the given transactions."""
+    limits = []
+    if limit is not None:
+        limits = [
+            FixturePendingLimit(
+                transactions=[H[r] for r in of], max_pending=limit
+            )
+        ]
+    return FixtureStep(
+        expect=FixtureExpect(
+            pending=[H[r] for r in pending],
+            not_pending=[H[r] for r in not_pending],
+            limits=limits,
+        )
+    )
+
+
+HEAD_MOVES = [
+    FixtureStep(submit=[A, B]),
+    expect(pending=[A, B]),
+    FixtureStep(advance_head=FixtureAdvanceHead(timestamp=100)),
+    expect(pending=[B], not_pending=[A]),
+]
+"""A is dropped by the new head; B, the control, stays."""
+
+BESIDE_A_CONTROL = [
+    FixtureStep(submit=[A, B]),
+    expect(pending=[B], not_pending=[A]),
+]
+
+UNDER_A_LIMIT = [
+    FixtureStep(submit=[A, B, C]),
+    expect(pending=[C], limit=1, of=[A, B]),
+]
+
+
+def replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    steps: List[FixtureStep],
+    **script: Any,
+) -> Any:
+    """Replay `steps` on a scripted client; return how it ended and its row."""
+    client = ScriptedClient(**script)
+    report = PoolReport(tmp_path, ["geth"], "rpc")
+    group: Any = SimpleNamespace(start=lambda _fixture: client, report=report)
+    fixture: Any = SimpleNamespace(
+        steps=steps, info={"mempool": {"rules": ["A_RULE"]}}
+    )
+    monkeypatch.setattr(test_pool.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(test_pool, "TWIN_TIMEOUT", 0.05)
+    record: Dict[str, Any] = dict(client="geth", test="replayed")
+    end = "pass"
+    try:
+        test_pool.fixture_steps(group, report, record, fixture)
+    except pytest.skip.Exception:
+        end = "skip"
+    except (pytest.fail.Exception, AssertionError):
+        end = "fail"
+    (row,) = [r for r in report.records if r["test"] == "replayed"]
+    assert client.closed
+    return SimpleNamespace(end=end, row=row, client=client)
+
+
+@pytest.mark.parametrize(
+    "steps,script,outcome,end",
+    [
+        (HEAD_MOVES, dict(evict=[A]), harness.AS_EXPECTED, "pass"),
+        # Eviction that follows the head by a few requests still counts.
+        (HEAD_MOVES, dict(evict=[A], lag=3), harness.AS_EXPECTED, "pass"),
+        # So does a pool that serves nothing while it re-checks.
+        (HEAD_MOVES, dict(evict=[A], blank=3), harness.AS_EXPECTED, "pass"),
+        (HEAD_MOVES, dict(), harness.SERVED_FORBIDDEN, "fail"),
+        (HEAD_MOVES, dict(evict=[A, B]), harness.POOL_EMPTIED, "skip"),
+        (
+            HEAD_MOVES,
+            dict(evict=[A], wrong_block=True),
+            harness.WRONG_BLOCK,
+            "skip",
+        ),
+        (HEAD_MOVES, dict(refuse=[A]), harness.NOT_ADMITTED, "skip"),
+        (HEAD_MOVES, dict(lose=[B]), harness.INCONCLUSIVE, "fail"),
+        (HEAD_MOVES, dict(dead=True), harness.INCONCLUSIVE, "fail"),
+        (BESIDE_A_CONTROL, dict(refuse=[A]), harness.AS_EXPECTED, "pass"),
+        (BESIDE_A_CONTROL, dict(), harness.ANNOUNCED_FORBIDDEN, "fail"),
+        (BESIDE_A_CONTROL, dict(silent=[A]), harness.SERVED_FORBIDDEN, "fail"),
+        (BESIDE_A_CONTROL, dict(refuse=[A, B]), harness.NOT_ADMITTED, "skip"),
+        (
+            BESIDE_A_CONTROL,
+            dict(refuse=[A], silent=[B]),
+            harness.TWIN_UNSEEN,
+            "fail",
+        ),
+        (BESIDE_A_CONTROL, dict(lose=[A]), harness.INCONCLUSIVE, "fail"),
+        (UNDER_A_LIMIT, dict(refuse=[B]), harness.AS_EXPECTED, "pass"),
+        (UNDER_A_LIMIT, dict(refuse=[A, B]), harness.AS_EXPECTED, "pass"),
+        (UNDER_A_LIMIT, dict(), harness.OVER_LIMIT, "fail"),
+    ],
+)
+def test_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    steps: List[FixtureStep],
+    script: Dict[str, Any],
+    outcome: str,
+    end: str,
+) -> None:
+    """A fixture's steps end in the outcome the client's behavior earns."""
+    played = replay(tmp_path, monkeypatch, steps, **script)
+    assert (played.row["outcome"], played.end) == (outcome, end)
+    assert played.row["rules"] == ["A_RULE"]
+
+
+def test_replay_asks_for_the_control_last(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reply cut short lacks the control, so it shows nothing."""
+    played = replay(tmp_path, monkeypatch, BESIDE_A_CONTROL, refuse=[A])
+    assert played.client.observer.fetched == [[H[A], H[B]]]
+
+
+def test_replay_hands_the_block_to_the_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The head moves to the fixture's timestamp with its transactions."""
+    steps = [
+        FixtureStep(submit=[A, B]),
+        expect(pending=[A, B]),
+        FixtureStep(
+            advance_head=FixtureAdvanceHead(timestamp=100, transactions=[C])
+        ),
+        expect(pending=[B], not_pending=[A]),
+    ]
+    played = replay(tmp_path, monkeypatch, steps, evict=[A])
+    assert played.end == "pass"
+    assert played.client.advanced == [(100, [C])]
+    assert played.row["block_statuses"] == [1]
+    # A block whose transaction failed changed nothing: no verdict.
+    failed = tmp_path / "failed"
+    played = replay(failed, monkeypatch, steps, evict=[A], block_status=0)
+    assert (played.row["outcome"], played.end) == (
+        harness.BLOCK_FAILED,
+        "skip",
+    )
+
+
+MINED = [
+    FixtureStep(submit=[A, B, C]),
+    expect(pending=[A, B, C]),
+    FixtureStep(
+        advance_head=FixtureAdvanceHead(timestamp=100, transactions=[A])
+    ),
+    expect(pending=[C], not_pending=[A, B]),
+]
+"""The block takes A and invalidates B; C, the control, stays."""
+
+
+@pytest.mark.parametrize(
+    "script,outcome,end",
+    [
+        (dict(evict=[A, B]), harness.AS_EXPECTED, "pass"),
+        # What the block took is gone; what it invalidated must go too.
+        (dict(evict=[A]), harness.SERVED_FORBIDDEN, "fail"),
+        (dict(evict=[A, B], block_status=None), harness.AS_EXPECTED, "pass"),
+    ],
+)
+def test_replay_judges_beside_a_mined_transaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    script: Dict[str, Any],
+    outcome: str,
+    end: str,
+) -> None:
+    """A transaction the block took does not hide one still held."""
+    played = replay(tmp_path, monkeypatch, MINED, **script)
+    assert (played.row["outcome"], played.end) == (outcome, end)
