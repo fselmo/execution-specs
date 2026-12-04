@@ -76,7 +76,6 @@ def fixture_steps(
         observer = client.ensure_observer()
         sides: Dict[Hash, Side] = {}
         held_before: Set[Hash] = set()
-        included: Set[Hash] = set()
         outcome = AS_EXPECTED
         for index, step in enumerate(fixture.steps):
             if step.submit is not None:
@@ -89,7 +88,6 @@ def fixture_steps(
                 in_block = client.advance_head(
                     int(step.advance_head.timestamp), wanted_in_block
                 )
-                included |= set(in_block)
                 record["built_from_pool"] = client.built_from_pool
                 if in_block != [transaction_hash(r) for r in wanted_in_block]:
                     # The client built the block from its pool: the state
