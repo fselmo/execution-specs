@@ -13,7 +13,7 @@ from typing import (
     Type,
 )
 
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from execution_testing.client_clis import TransitionTool
 from execution_testing.exceptions.exceptions.base import to_pipe_str
@@ -21,8 +21,12 @@ from execution_testing.execution import LabeledExecuteFormat
 from execution_testing.fixtures import FixtureFormat, LabeledFixtureFormat
 from execution_testing.fixtures.common import FixtureBlobSchedule
 from execution_testing.fixtures.mempool import (
+    FixtureAdvanceHead,
+    FixtureExpect,
     FixtureHead,
     FixtureNextBlock,
+    FixturePendingLimit,
+    FixtureStep,
     MempoolFixture,
 )
 from execution_testing.fixtures.state import FixtureConfig
@@ -38,21 +42,61 @@ HEAD_BLOCK_TIME = 12
 """Seconds between the head block and the next block."""
 
 
+class _Step(BaseModel):
+    """A step of a mempool test; transactions are compared by identity."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
+
+
+class Submit(_Step):
+    """Hand transactions to the pool, in order."""
+
+    txs: List[Transaction]
+
+
+class AdvanceHead(_Step):
+    """Make a block stamped `timestamp`, holding `txs`, the new head."""
+
+    timestamp: int
+    txs: List[Transaction] = Field(default_factory=list)
+
+
+class Expect(_Step):
+    """
+    State what the pool holds now.
+
+    `not_pending` needs a `pending` control beside it: a consumer that
+    watches a live node can show an absence only next to a presence.
+    `at_most` bounds how many of a group may be pending when the rules
+    do not say which.
+    """
+
+    pending: List[Transaction] = Field(default_factory=list)
+    not_pending: List[Transaction] = Field(default_factory=list)
+    at_most: List[tuple[int, List[Transaction]]] = Field(default_factory=list)
+
+
 class MempoolTest(BaseTest):
     """
     Filler type that tests whether a client admits a single transaction to
-    an empty mempool and broadcasts it.
+    an empty mempool and broadcasts it, or what its pool holds after a
+    list of steps.
     """
 
     env: Environment = Field(default_factory=Environment)
     """Environment of the next block, which the head is derived from."""
     pre: Alloc
-    tx: Transaction
+    tx: Transaction | None = None
     """
     Transaction under test. Its `error` is the exception the execution
     specification raises for it in the next block, if any.
     """
-    broadcast: bool
+    broadcast: bool | None = None
+    steps: List[Submit | AdvanceHead | Expect] | None = None
+    """
+    In place of `tx` and `broadcast`: submissions, new heads and what
+    the pool is expected to hold after them.
+    """
     rules: List[str] = Field(default_factory=list)
     """
     IDs of the admission rules the test exercises. For a transaction that
@@ -84,8 +128,22 @@ class MempoolTest(BaseTest):
         del fixture_format
         return fork.transitions_from().pre_allocation()
 
+    @model_validator(mode="after")
+    def _one_shape(self) -> "MempoolTest":
+        """Take one transaction and its outcome, or steps, never both."""
+        single = self.tx is not None and self.broadcast is not None
+        if self.steps is None and not single:
+            raise ValueError("give `tx` and `broadcast`, or `steps`")
+        if self.steps is not None and (
+            self.tx is not None or self.broadcast is not None
+        ):
+            raise ValueError("`steps` replaces `tx` and `broadcast`")
+        return self
+
     def expectation_source(self) -> str:
         """Return where the expected outcome comes from."""
+        if self.tx is None:
+            return "author"
         if self.tx.error is not None:
             return "execution-specification"
         return "author"
@@ -96,7 +154,7 @@ class MempoolTest(BaseTest):
             "expectationSource": self.expectation_source(),
             "rules": self.rules,
         }
-        if self.tx.error is not None:
+        if self.tx is not None and self.tx.error is not None:
             info["exception"] = to_pipe_str(self.tx.error)
         return info
 
@@ -143,24 +201,9 @@ class MempoolTest(BaseTest):
             blob_gas_used=blob_gas_used,
         )
 
-    def make_mempool_test_fixture(self, t8n: TransitionTool) -> FillResult:
-        """Create a fixture from the mempool test definition."""
-        assert self.mempool_ruleset, "no `mempool_ruleset` fixture is defined"
-        if self.broadcast:
-            assert self.tx.error is None, (
-                "a broadcast transaction must be valid for the next block"
-            )
-        else:
-            assert self.tx.error is not None or self.rules, (
-                "a valid transaction that is not broadcast must name the "
-                "rules it breaks"
-            )
-        fork = self.fork.fork_at(
-            block_number=self.env.number, timestamp=self.env.timestamp
-        )
-        env = self.env.set_fork_requirements(fork)
-        env.check_fork_fields(fork)
-        tx = self.tx.with_gas_limit(
+    def _signed(self, tx: Transaction, fork: Fork, env: Environment) -> Any:
+        """Return `tx` with its gas limit set and signed."""
+        return tx.with_gas_limit(
             max_gas_limit=env.gas_limit,
             transaction_gas_limit_cap=fork.transaction_gas_limit_cap(),
             state_gas_reservoir_enabled=fork.state_gas_reservoir_enabled(),
@@ -168,12 +211,19 @@ class MempoolTest(BaseTest):
                 fork.transaction_total_gas_limit_cap()
             ),
         ).with_signature_and_sender(keep_secret_key=True)
-        pre_alloc = self.genesis_alloc(
-            self.pre, fork=self.fork, fixture_format=MempoolFixture
-        )
 
-        # The execution specification must raise the transaction's `error`,
-        # and accept it when there is none.
+    def _check_against_spec(
+        self,
+        t8n: TransitionTool,
+        tx: Any,
+        fork: Fork,
+        env: Environment,
+        pre_alloc: Alloc,
+    ) -> None:
+        """
+        Run `tx` alone in the next block: the execution specification must
+        raise its `error`, and accept it when there is none.
+        """
         transition_tool_output = t8n.evaluate(
             transition_tool_data=TransitionTool.TransitionToolData(
                 alloc=pre_alloc,
@@ -197,6 +247,232 @@ class MempoolTest(BaseTest):
             pprint(transition_tool_output.result)
             raise e
 
+    def _rejected_after(
+        self,
+        t8n: TransitionTool,
+        blocks: List[Any],
+        tx: Any,
+        fork: Fork,
+        env: Environment,
+        pre_alloc: Alloc,
+    ) -> bool:
+        """
+        Return whether the execution specification rejects `tx` in the
+        block `env` describes, once the transactions of `blocks` have run.
+
+        Every earlier block's transactions run in that one block, before
+        `tx`: their effect on the state is what the verdict needs, not
+        the block each was in.
+        """
+        output = t8n.evaluate(
+            transition_tool_data=TransitionTool.TransitionToolData(
+                alloc=pre_alloc,
+                txs=[*blocks, tx],
+                # A block needs a parent hash to name; any will do.
+                env=env.copy(block_hashes={int(env.number) - 1: 1}),
+                fork=fork,
+                chain_id=self.chain_id,
+                reward=0,
+                blob_schedule=fork.blob_schedule(),
+                # More than one transaction: not a state test.
+                state_test=False,
+            ),
+        )
+        rejected = {r.index for r in output.result.rejected_transactions}
+        assert not rejected & set(range(len(blocks))), (
+            "a transaction of a new head's block is itself invalid"
+        )
+        return len(blocks) in rejected
+
+    def _fixture_steps(
+        self,
+        t8n: TransitionTool,
+        fork: Fork,
+        env: Environment,
+        pre_alloc: Alloc,
+    ) -> List[FixtureStep]:
+        """Check the steps and return them as the fixture holds them."""
+        assert self.steps, "a test with steps has at least one"
+        assert self.rules, "a test with steps names the rules it exercises"
+        signed: Dict[int, Any] = {}
+        hashes: set[Any] = set()
+        pooled: Dict[int, int] = {}
+        """By transaction, how many heads had come when it was submitted."""
+        seen_pending: set[int] = set()
+        mined: List[Any] = []
+        mined_ids: set[int] = set()
+        heads = 0
+        head_timestamp = int(env.timestamp) - HEAD_BLOCK_TIME
+
+        def sign(tx: Transaction) -> Any:
+            signed[id(tx)] = self._signed(tx, fork, env)
+            assert signed[id(tx)].hash not in hashes, (
+                "a transaction is submitted once: clients remember the "
+                "hashes they have seen"
+            )
+            hashes.add(signed[id(tx)].hash)
+            return signed[id(tx)]
+
+        def in_pool(tx: Transaction) -> Any:
+            assert id(tx) in pooled, (
+                "an expectation names a transaction no earlier step "
+                "submitted to the pool"
+            )
+            return signed[id(tx)]
+
+        steps: List[FixtureStep] = []
+        for step in self.steps:
+            if isinstance(step, Submit):
+                assert step.txs, "a submission holds a transaction"
+                for tx in step.txs:
+                    assert id(tx) not in signed, (
+                        "a transaction is submitted once: clients remember "
+                        "the hashes they have seen"
+                    )
+                    self._check_against_spec(
+                        t8n, sign(tx), fork, env, pre_alloc
+                    )
+                    pooled[id(tx)] = heads
+                steps.append(
+                    FixtureStep(
+                        submit=[signed[id(tx)].rlp() for tx in step.txs]
+                    )
+                )
+            elif isinstance(step, AdvanceHead):
+                assert step.timestamp > head_timestamp, (
+                    "a new head is stamped after the head before it"
+                )
+                for tx in step.txs:
+                    if id(tx) not in signed:
+                        # A transaction the pool never saw: it arrives
+                        # in the block.
+                        sign(tx)
+                    assert id(tx) not in mined_ids, (
+                        "a transaction is in one block"
+                    )
+                    mined_ids.add(id(tx))
+                    mined.append(signed[id(tx)])
+                heads += 1
+                head_timestamp = step.timestamp
+                steps.append(
+                    FixtureStep(
+                        advance_head=FixtureAdvanceHead(
+                            timestamp=step.timestamp,
+                            transactions=[
+                                signed[id(tx)].rlp() for tx in step.txs
+                            ],
+                        )
+                    )
+                )
+            else:
+                bounded = [tx for _, group in step.at_most for tx in group]
+                assert step.pending or step.not_pending or bounded, (
+                    "an expectation names a transaction"
+                )
+                assert step.pending or not (step.not_pending or bounded), (
+                    "an absence needs a pending control in the same step"
+                )
+                absent = {id(tx) for tx in [*step.not_pending, *bounded]}
+                for tx in step.pending:
+                    assert id(tx) not in absent, (
+                        "a transaction is expected pending or absent, not both"
+                    )
+                    assert id(tx) not in mined_ids, (
+                        "a transaction a block took is no longer pending"
+                    )
+                    assert tx.error is None, (
+                        "a transaction expected pending must be valid"
+                    )
+                for count, group in step.at_most:
+                    assert 0 <= count < len(group), (
+                        "a limit is at least zero and below the size of "
+                        "its group, or it bounds nothing"
+                    )
+                for tx in step.not_pending:
+                    in_pool(tx)
+                    # Announced before a head, only an earlier expectation
+                    # tells a consumer that announcement is old.
+                    assert pooled[id(tx)] == heads or id(tx) in seen_pending, (
+                        "a transaction expected gone after a new head was "
+                        "expected pending before it"
+                    )
+                if heads:
+                    # After a new head, the execution specification says
+                    # what the next block could still include.
+                    after = env.copy(
+                        timestamp=head_timestamp + HEAD_BLOCK_TIME
+                    )
+                    for tx in step.pending:
+                        assert not self._rejected_after(
+                            t8n, mined, in_pool(tx), fork, after, pre_alloc
+                        ), (
+                            "a transaction expected pending is invalid after "
+                            "the new head"
+                        )
+                    for tx in step.not_pending:
+                        if id(tx) in mined_ids:
+                            continue
+                        assert self._rejected_after(
+                            t8n, mined, in_pool(tx), fork, after, pre_alloc
+                        ), (
+                            "a transaction expected gone is still valid after "
+                            "the new head"
+                        )
+                seen_pending |= {id(tx) for tx in step.pending}
+                steps.append(
+                    FixtureStep(
+                        expect=FixtureExpect(
+                            pending=[in_pool(tx).hash for tx in step.pending],
+                            not_pending=[
+                                in_pool(tx).hash for tx in step.not_pending
+                            ],
+                            limits=[
+                                FixturePendingLimit(
+                                    transactions=[
+                                        in_pool(tx).hash for tx in group
+                                    ],
+                                    max_pending=count,
+                                )
+                                for count, group in step.at_most
+                            ],
+                        )
+                    )
+                )
+        assert isinstance(self.steps[-1], Expect), (
+            "the last step states what the pool holds"
+        )
+        return steps
+
+    def make_mempool_test_fixture(self, t8n: TransitionTool) -> FillResult:
+        """Create a fixture from the mempool test definition."""
+        assert self.mempool_ruleset, "no `mempool_ruleset` fixture is defined"
+        if self.tx is not None:
+            if self.broadcast:
+                assert self.tx.error is None, (
+                    "a broadcast transaction must be valid for the next block"
+                )
+            else:
+                assert self.tx.error is not None or self.rules, (
+                    "a valid transaction that is not broadcast must name the "
+                    "rules it breaks"
+                )
+        fork = self.fork.fork_at(
+            block_number=self.env.number, timestamp=self.env.timestamp
+        )
+        env = self.env.set_fork_requirements(fork)
+        env.check_fork_fields(fork)
+        pre_alloc = self.genesis_alloc(
+            self.pre, fork=self.fork, fixture_format=MempoolFixture
+        )
+        transaction = None
+        steps = None
+        if self.tx is not None:
+            tx = self._signed(self.tx, fork, env)
+            self._check_against_spec(t8n, tx, fork, env, pre_alloc)
+            transaction = tx.rlp()
+        else:
+            steps = self._fixture_steps(t8n, fork, env, pre_alloc)
+
         fixture = MempoolFixture(
             network=fork,
             config=FixtureConfig(
@@ -213,8 +489,9 @@ class MempoolTest(BaseTest):
                 excess_blob_gas=env.excess_blob_gas,
             ),
             pre=pre_alloc,
-            transaction=tx.rlp(),
+            transaction=transaction,
             broadcast=self.broadcast,
+            steps=steps,
             mempool_ruleset=self.mempool_ruleset,
             info={"mempool": self.info()},
         )
