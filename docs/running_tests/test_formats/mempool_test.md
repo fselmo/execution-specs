@@ -41,6 +41,19 @@ The test is consumed through a client command (for example `evm mempooltest <fix
 
 A hash returned by `eth_sendRawTransaction` is not evidence of a `true` outcome, because clients also return one for queued transactions.
 
+### Tests with steps
+
+A test of a rule that depends on other pooled transactions, or on a head that moves, has [`steps`](#-steps-listfixturestep) in place of `txbytes` and `broadcast`. Perform them in order, on one pool:
+
+1. For a [`submit`](#-submit-listbytes) step, submit each transaction to the pool as a remote transaction, in order.
+2. For an [`advanceHead`](#-advancehead-fixtureadvancehead) step, make a block stamped `timestamp` that holds exactly `transactions`, in order, the new head, and let the pool process it. The transactions need not have been in the pool.
+3. For an [`expect`](#-expect-fixtureexpect) step, read the pool:
+    - If a transaction in `pending` is not executable (pending), fail the test.
+    - If a transaction in `notPending` is executable (pending), fail the test.
+    - If more than `maxPending` of the transactions of an entry in `limits` are executable (pending), fail the test.
+
+A consumer that watches a running node instead reads "executable" as: the node announced the transaction to a peer and returns it when asked by hash. For such a consumer an absence is evidence only beside a presence, which is why every `expect` step that names a `notPending` transaction or a limit also names a `pending` one.
+
 ## Structures
 
 ### `Fixture`
@@ -67,7 +80,7 @@ State at the head block.
 
 #### - `txbytes`: [`Bytes`](./common_types.md#bytes)
 
-Network encoding of the transaction under test.
+Network encoding of the transaction under test. Missing in a test with `steps`.
 
 #### - `transaction`: `Mapping`
 
@@ -79,7 +92,11 @@ Pool configuration the consumer must apply.
 
 #### - `broadcast`: `bool`
 
-Whether the client must admit the transaction as executable and announce it to its peers.
+Whether the client must admit the transaction as executable and announce it to its peers. Missing in a test with `steps`.
+
+#### - `steps`: `List[`[`FixtureStep`](#fixturestep)`]`
+
+Actions of a test with steps, in place of `txbytes` and `broadcast`. See [Tests with steps](#tests-with-steps).
 
 #### - `mempoolRuleset`: `str`
 
@@ -96,6 +113,56 @@ Exception the execution specification raises for the transaction in the next blo
 #### - `_info.mempool.expectationSource`: `str`
 
 Where the expected outcome comes from: `execution-specification` (a transaction the execution specification rejects, checked when filling) or `author` (a valid transaction, whose outcome under the admission rules is asserted by the test author). Consumers do not use it.
+
+### `FixtureStep`
+
+One action. Exactly one of its fields is present.
+
+#### - `submit`: `List[`[`Bytes`](./common_types.md#bytes)`]`
+
+Network encodings of the transactions to submit, in order.
+
+#### - `advanceHead`: [`FixtureAdvanceHead`](#fixtureadvancehead)
+
+The block that becomes the new head.
+
+#### - `expect`: [`FixtureExpect`](#fixtureexpect)
+
+What the pool holds after the steps before this one.
+
+### `FixtureAdvanceHead`
+
+#### - `timestamp`: [`ZeroPaddedHexNumber`](./common_types.md#zeropaddedhexnumber)
+
+Timestamp of the new head block.
+
+#### - `transactions`: `List[`[`Bytes`](./common_types.md#bytes)`]`
+
+Transactions of the new head block, in order. Empty for an empty block.
+
+### `FixtureExpect`
+
+#### - `pending`: `List[`[`Hash`](./common_types.md#hash)`]`
+
+Transactions that must be executable (pending).
+
+#### - `notPending`: `List[`[`Hash`](./common_types.md#hash)`]`
+
+Transactions that must not be executable (pending).
+
+#### - `limits`: `List[`[`FixturePendingLimit`](#fixturependinglimit)`]`
+
+Bounds on groups of transactions, for rules that limit how many may be pending without saying which.
+
+### `FixturePendingLimit`
+
+#### - `transactions`: `List[`[`Hash`](./common_types.md#hash)`]`
+
+The group of transactions.
+
+#### - `maxPending`: [`ZeroPaddedHexNumber`](./common_types.md#zeropaddedhexnumber)
+
+How many of the group may be executable (pending) at most.
 
 ### `FixtureHead`
 

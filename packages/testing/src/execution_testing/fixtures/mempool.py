@@ -1,13 +1,14 @@
 """MempoolTest types."""
 
-from typing import ClassVar
+from typing import ClassVar, List
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from execution_testing.base_types import (
     Alloc,
     Bytes,
     CamelModel,
+    Hash,
     ZeroPaddedHexNumber,
 )
 from execution_testing.forks import Fork, TransitionFork
@@ -43,6 +44,62 @@ class FixturePolicy(CamelModel):
     min_tip: ZeroPaddedHexNumber = ZeroPaddedHexNumber(0)
 
 
+class FixtureAdvanceHead(CamelModel):
+    """A block the consumer makes the new head."""
+
+    timestamp: ZeroPaddedHexNumber
+    transactions: List[Bytes] = Field(default_factory=list)
+    """The transactions of the block, in order; none for an empty block."""
+
+
+class FixturePendingLimit(CamelModel):
+    """A bound on how many of a set of transactions may be pending."""
+
+    transactions: List[Hash]
+    max_pending: ZeroPaddedHexNumber
+
+
+class FixtureExpect(CamelModel):
+    """
+    What the pool holds after the steps before this one.
+
+    A transaction in `not_pending` is absent only as far as the consumer
+    can see, so the step must list in `pending` at least one transaction
+    whose presence shows that the consumer could see.
+    """
+
+    pending: List[Hash] = Field(default_factory=list)
+    not_pending: List[Hash] = Field(default_factory=list)
+    limits: List[FixturePendingLimit] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _absence_beside_a_control(self) -> "FixtureExpect":
+        """Refuse an absence with no pending transaction to vouch for it."""
+        if not (self.pending or self.not_pending or self.limits):
+            raise ValueError("an expectation names a transaction")
+        if (self.not_pending or self.limits) and not self.pending:
+            raise ValueError(
+                "an absence needs a pending control in the same step"
+            )
+        return self
+
+
+class FixtureStep(CamelModel):
+    """One action of a test, performed in order. Exactly one field is set."""
+
+    submit: List[Bytes] | None = None
+    advance_head: FixtureAdvanceHead | None = None
+    expect: FixtureExpect | None = None
+
+    @model_validator(mode="after")
+    def _one_action(self) -> "FixtureStep":
+        """Refuse a step that is no action, or more than one."""
+        given = [self.submit, self.advance_head, self.expect]
+        if sum(action is not None for action in given) != 1:
+            raise ValueError("a step is exactly one action")
+        return self
+
+
 class MempoolFixture(BaseFixture):
     """Fixture for a single MempoolTest."""
 
@@ -57,9 +114,14 @@ class MempoolFixture(BaseFixture):
     head: FixtureHead
     next_block: FixtureNextBlock
     pre: Alloc
-    transaction: Bytes = Field(..., alias="txbytes")
+    transaction: Bytes | None = Field(None, alias="txbytes")
     policy: FixturePolicy = Field(default_factory=FixturePolicy)
-    broadcast: bool
+    broadcast: bool | None = None
+    steps: List[FixtureStep] | None = None
+    """
+    The actions of a test of several transactions or a moving head, in
+    place of `txbytes` and `broadcast`.
+    """
     mempool_ruleset: str
 
     def get_fork(self) -> Fork | TransitionFork | None:
