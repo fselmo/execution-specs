@@ -22,6 +22,7 @@ from .harness import (
     AS_EXPECTED,
     BLOCK_FAILED,
     BLOCK_UNCONFIRMED,
+    HEAD_DIFFERS,
     INCONCLUSIVE,
     OBSERVER_ERRORS,
     OUTCOME_OF,
@@ -127,6 +128,8 @@ def fixture_steps(
         sides: Dict[Hash, Side] = {}
         held_before: Set[Hash] = set()
         head_at: Optional[float] = None
+        # What the fill ran the next head as: the block after the last.
+        filled_as = fixture.next_block
         seen = AS_EXPECTED
         for index, step in enumerate(steps_of(fixture, client.canary)):
             if step.submit is not None:
@@ -147,6 +150,25 @@ def fixture_steps(
                     record["steps"].append(dict(step=index, seen=seen))
                     break
                 head_at = time.monotonic()
+                wanted_head = dict(
+                    filled_as.model_dump(exclude_none=True),
+                    timestamp=step.advance_head.timestamp,
+                )
+                built = client.head_values()
+                differs = {
+                    name: (int(value), built[name])
+                    for name, value in wanted_head.items()
+                    if built[name] != int(value)
+                }
+                filled_as = step.advance_head.next_block
+                if differs:
+                    # Fees or time the later expectations were judged
+                    # with are not those the client's pool sees.
+                    seen = HEAD_DIFFERS
+                    record["steps"].append(
+                        dict(step=index, seen=seen, differs=differs)
+                    )
+                    break
                 statuses = client.receipt_statuses(in_block)
                 record["block_statuses"] = statuses
                 if any(status != 1 for status in statuses):
