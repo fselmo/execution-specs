@@ -341,6 +341,10 @@ class MempoolTest(BaseTest):
     ) -> List[FixtureStep]:
         """Check the steps and return them as the fixture holds them."""
         assert self.steps, "a test with steps has at least one"
+        assert not env.withdrawals, (
+            "a new head's block carries no withdrawals: the fixture has no "
+            "place for them"
+        )
         assert self.rules, "a test with steps names the rules it exercises"
         signed: Dict[int, Any] = {}
         hashes: set[Any] = set()
@@ -416,6 +420,7 @@ class MempoolTest(BaseTest):
                             transactions=[
                                 signed[id(tx)].rlp() for tx in step.txs
                             ],
+                            fee_recipient=env.fee_recipient,
                             next_block=FixtureNextBlock(
                                 number=after.number,
                                 timestamp=after.timestamp,
