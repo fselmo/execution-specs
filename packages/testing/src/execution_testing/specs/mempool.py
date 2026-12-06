@@ -10,12 +10,13 @@ from typing import (
     List,
     Mapping,
     Sequence,
+    Tuple,
     Type,
 )
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from execution_testing.client_clis import TransitionTool
+from execution_testing.client_clis import LazyAlloc, TransitionTool
 from execution_testing.exceptions.exceptions.base import to_pipe_str
 from execution_testing.execution import LabeledExecuteFormat
 from execution_testing.fixtures import FixtureFormat, LabeledFixtureFormat
@@ -218,33 +219,28 @@ class MempoolTest(BaseTest):
         tx: Any,
         fork: Fork,
         env: Environment,
-        pre_alloc: Alloc,
-        blocks: Sequence[Any] = (),
+        pre_alloc: Alloc | LazyAlloc,
     ) -> None:
         """
-        Run `tx` in the next block, after the transactions of `blocks`:
-        the execution specification must raise its `error`, and accept
-        it when there is none.
+        Run `tx` alone in the block `env` describes, on the state
+        `pre_alloc`: the execution specification must raise its `error`,
+        and accept it when there is none.
         """
-        if blocks:
-            # A block needs a parent hash to name; any will do.
-            env = env.copy(block_hashes={int(env.number) - 1: 1})
         transition_tool_output = t8n.evaluate(
             transition_tool_data=TransitionTool.TransitionToolData(
                 alloc=pre_alloc,
-                txs=[*blocks, tx],
+                txs=[tx],
                 env=env,
                 fork=fork,
                 chain_id=self.chain_id,
                 reward=0,
                 blob_schedule=fork.blob_schedule(),
-                # More than one transaction: not a state test.
-                state_test=not blocks,
+                state_test=True,
             ),
         )
         try:
             verify_transactions(
-                txs=[*blocks, tx],
+                txs=[tx],
                 result=transition_tool_output.result,
                 transition_tool_exceptions_reliable=t8n.exception_mapper.reliable,
             )
@@ -253,42 +249,88 @@ class MempoolTest(BaseTest):
             pprint(transition_tool_output.result)
             raise e
 
-    def _rejected_after(
+    def _rejected(
         self,
         t8n: TransitionTool,
-        blocks: List[Any],
         tx: Any,
         fork: Fork,
         env: Environment,
-        pre_alloc: Alloc,
+        alloc: Alloc | LazyAlloc,
     ) -> bool:
         """
-        Return whether the execution specification rejects `tx` in the
-        block `env` describes, once the transactions of `blocks` have run.
-
-        Every earlier block's transactions run in that one block, before
-        `tx`: their effect on the state is what the verdict needs, not
-        the block each was in.
+        Return whether the execution specification rejects `tx`, alone
+        in the block `env` describes, on the state `alloc`.
         """
         output = t8n.evaluate(
             transition_tool_data=TransitionTool.TransitionToolData(
-                alloc=pre_alloc,
-                txs=[*blocks, tx],
+                alloc=alloc,
+                txs=[tx],
+                env=env,
+                fork=fork,
+                chain_id=self.chain_id,
+                reward=0,
+                blob_schedule=fork.blob_schedule(),
+                state_test=True,
+            ),
+        )
+        return bool(output.result.rejected_transactions)
+
+    def _mine(
+        self,
+        t8n: TransitionTool,
+        txs: List[Any],
+        fork: Fork,
+        env: Environment,
+        alloc: Alloc | LazyAlloc,
+    ) -> Tuple[Alloc | LazyAlloc, Environment]:
+        """
+        Run the block `env` describes, holding `txs`, on the state
+        `alloc`. Return the state it leaves and the environment of the
+        block after it, as the block's gas and blob gas make it.
+        """
+        output = t8n.evaluate(
+            transition_tool_data=TransitionTool.TransitionToolData(
+                alloc=alloc,
+                txs=txs,
                 # A block needs a parent hash to name; any will do.
                 env=env.copy(block_hashes={int(env.number) - 1: 1}),
                 fork=fork,
                 chain_id=self.chain_id,
                 reward=0,
                 blob_schedule=fork.blob_schedule(),
-                # More than one transaction: not a state test.
                 state_test=False,
             ),
         )
-        rejected = {r.index for r in output.result.rejected_transactions}
-        assert not rejected & set(range(len(blocks))), (
+        result = output.result
+        assert not result.rejected_transactions, (
             "a transaction of a new head's block is itself invalid"
         )
-        return len(blocks) in rejected
+        assert all(
+            receipt.status is None or int(receipt.status) == 1
+            for receipt in result.receipts
+        ), "a transaction of a new head's block does not succeed"
+        assert output.alloc is not None
+        base_fee = None
+        if env.base_fee_per_gas is not None:
+            base_fee = fork.base_fee_per_gas_calculator()(
+                parent_base_fee_per_gas=int(env.base_fee_per_gas),
+                parent_gas_used=int(result.gas_used),
+                parent_gas_limit=int(env.gas_limit),
+            )
+        excess_blob_gas = None
+        if env.excess_blob_gas is not None:
+            assert env.base_fee_per_gas is not None
+            excess_blob_gas = fork.excess_blob_gas_calculator()(
+                parent_excess_blob_gas=int(env.excess_blob_gas),
+                parent_blob_gas_used=int(result.blob_gas_used or 0),
+                parent_base_fee_per_gas=int(env.base_fee_per_gas),
+            )
+        return output.alloc, env.copy(
+            number=int(env.number) + 1,
+            timestamp=int(env.timestamp) + HEAD_BLOCK_TIME,
+            base_fee_per_gas=base_fee,
+            excess_blob_gas=excess_blob_gas,
+        )
 
     def _fixture_steps(
         self,
@@ -305,11 +347,13 @@ class MempoolTest(BaseTest):
         pooled: Dict[int, int] = {}
         """By transaction, how many heads had come when it was submitted."""
         seen_pending: set[int] = set()
-        mined: List[Any] = []
         mined_ids: set[int] = set()
         heads = 0
         head_timestamp = int(env.timestamp) - HEAD_BLOCK_TIME
+        state: Alloc | LazyAlloc = pre_alloc
+        """The state the last head left."""
         after = env
+        """The block after the last head, which a pool validates against."""
 
         def sign(tx: Transaction) -> Any:
             signed[id(tx)] = self._signed(tx, fork, env)
@@ -336,11 +380,7 @@ class MempoolTest(BaseTest):
                         "a transaction is submitted once: clients remember "
                         "the hashes they have seen"
                     )
-                    # After a new head the transaction meets the state
-                    # and the time that head left.
-                    self._check_against_spec(
-                        t8n, sign(tx), fork, after, pre_alloc, mined
-                    )
+                    self._check_against_spec(t8n, sign(tx), fork, after, state)
                     pooled[id(tx)] = heads
                 steps.append(
                     FixtureStep(
@@ -360,10 +400,15 @@ class MempoolTest(BaseTest):
                         "a transaction is in one block"
                     )
                     mined_ids.add(id(tx))
-                    mined.append(signed[id(tx)])
                 heads += 1
                 head_timestamp = step.timestamp
-                after = env.copy(timestamp=head_timestamp + HEAD_BLOCK_TIME)
+                state, after = self._mine(
+                    t8n,
+                    [signed[id(tx)] for tx in step.txs],
+                    fork,
+                    after.copy(timestamp=step.timestamp),
+                    state,
+                )
                 steps.append(
                     FixtureStep(
                         advance_head=FixtureAdvanceHead(
@@ -371,6 +416,12 @@ class MempoolTest(BaseTest):
                             transactions=[
                                 signed[id(tx)].rlp() for tx in step.txs
                             ],
+                            next_block=FixtureNextBlock(
+                                number=after.number,
+                                timestamp=after.timestamp,
+                                base_fee_per_gas=after.base_fee_per_gas,
+                                excess_blob_gas=after.excess_blob_gas,
+                            ),
                         )
                     )
                 )
@@ -414,8 +465,8 @@ class MempoolTest(BaseTest):
                     # After a new head, the execution specification says
                     # what the next block could still include.
                     for tx in step.pending:
-                        assert not self._rejected_after(
-                            t8n, mined, in_pool(tx), fork, after, pre_alloc
+                        assert not self._rejected(
+                            t8n, in_pool(tx), fork, after, state
                         ), (
                             "a transaction expected pending is invalid after "
                             "the new head"
@@ -423,8 +474,8 @@ class MempoolTest(BaseTest):
                     for tx in step.not_pending:
                         if id(tx) in mined_ids:
                             continue
-                        assert self._rejected_after(
-                            t8n, mined, in_pool(tx), fork, after, pre_alloc
+                        assert self._rejected(
+                            t8n, in_pool(tx), fork, after, state
                         ), (
                             "a transaction expected gone is still valid after "
                             "the new head"

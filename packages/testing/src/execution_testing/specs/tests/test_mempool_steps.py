@@ -37,48 +37,48 @@ def spec(monkeypatch: pytest.MonkeyPatch) -> Any:
     """
     Stand in for the execution specification: record what it is asked,
     and reject after a new head the transactions named in `invalid`.
+
+    A state is the number of blocks run so far.
     """
     asked: Any = type("Asked", (), {})()
     asked.alone = []
     asked.checked = []
     asked.after = []
+    asked.mined = []
     asked.invalid = set()
 
     def alone(
-        self: Any,
-        t8n: Any,
-        tx: Any,
-        fork: Any,
-        env: Any,
-        pre_alloc: Any,
-        blocks: Any = (),
+        self: Any, t8n: Any, tx: Any, fork: Any, env: Any, state: Any
     ) -> None:
-        del self, t8n, fork, pre_alloc
+        del self, t8n, fork
         when = int(env.timestamp)
+        blocks = state if isinstance(state, int) else 0
         asked.alone.append(tx.hash)
-        asked.checked.append(([b.hash for b in blocks], tx.hash, when))
-        late = bool(blocks) or when != int(ENV.timestamp)
-        if late and (tx.hash in asked.invalid) != (tx.error is not None):
+        asked.checked.append((blocks, tx.hash, when))
+        if blocks and (tx.hash in asked.invalid) != (tx.error is not None):
             raise AssertionError("the specification disagrees about its error")
 
-    def after(
-        self: Any,
-        t8n: Any,
-        blocks: List[Any],
-        tx: Any,
-        fork: Any,
-        env: Any,
-        *_: Any,
+    def rejected(
+        self: Any, t8n: Any, tx: Any, fork: Any, env: Any, state: Any
     ) -> bool:
         del self, t8n, fork
-        asked.after.append(
-            ([b.hash for b in blocks], tx.hash, int(env.timestamp))
-        )
         when = int(env.timestamp)
+        asked.after.append((state, tx.hash, when))
         return tx.hash in asked.invalid or (tx.hash, when) in asked.invalid
 
+    def mine(
+        self: Any, t8n: Any, txs: Any, fork: Any, env: Any, state: Any
+    ) -> Any:
+        del self, t8n, fork
+        blocks = state if isinstance(state, int) else 0
+        asked.mined.append(([tx.hash for tx in txs], int(env.timestamp)))
+        return blocks + 1, env.copy(
+            number=int(env.number) + 1, timestamp=int(env.timestamp) + 12
+        )
+
     monkeypatch.setattr(MempoolTest, "_check_against_spec", alone)
-    monkeypatch.setattr(MempoolTest, "_rejected_after", after)
+    monkeypatch.setattr(MempoolTest, "_rejected", rejected)
+    monkeypatch.setattr(MempoolTest, "_mine", mine)
     return asked
 
 
@@ -127,8 +127,8 @@ def test_steps_are_written_as_given(spec: Any) -> None:
 
 def test_the_specification_is_asked_after_every_head(spec: Any) -> None:
     """
-    After a head the specification judges each expectation: with every
-    block so far run first, in the block that follows the new head.
+    After a head the specification judges each expectation: on the
+    state the blocks so far left, in the block that follows the new head.
     """
     a, b, x, y = (transaction(key) for key in (1, 2, 3, 4))
     steps = [
@@ -141,9 +141,15 @@ def test_the_specification_is_asked_after_every_head(spec: Any) -> None:
     ]
     with pytest.raises(AssertionError, match="still valid after the new head"):
         filled(steps)
-    blocks = sorted({tuple(asked[0]) for asked in spec.after}, key=len)
-    assert [len(b) for b in blocks] == [1, 2]
-    assert {asked[2] for asked in spec.after} == {HEAD + 24, HEAD + 112}
+    # Each block is run once, in order, at its own time.
+    assert [(len(txs), when) for txs, when in spec.mined] == [
+        (1, HEAD + 12),
+        (1, HEAD + 100),
+    ]
+    assert {(asked[0], asked[2]) for asked in spec.after} == {
+        (1, HEAD + 24),
+        (2, HEAD + 112),
+    }
     # Said to be rejected, the same test fills.
     spec.invalid = {(spec.after[-1][1], HEAD + 112)}
     spec.after.clear()
@@ -162,7 +168,8 @@ def test_a_head_without_transactions_is_judged_too(spec: Any) -> None:
                 Expect(pending=[b], not_pending=[a]),
             ]
         )
-    assert {asked[2] for asked in spec.after} == {HEAD + 512}
+    assert spec.mined == [([], HEAD + 500)]
+    assert {(asked[0], asked[2]) for asked in spec.after} == {(1, HEAD + 512)}
 
 
 def test_a_pending_transaction_must_survive_the_head(spec: Any) -> None:
@@ -398,9 +405,7 @@ def test_a_submission_after_a_head_is_judged_after_it(spec: Any) -> None:
     steps = filled([*late, Expect(pending=[a, c])])
     ha, hc = hash_of(steps, 0, 0), hash_of(steps, 4, 0)
     assert spec.alone == [ha, hc]
-    assert spec.checked[0] == ([], ha, HEAD + 12)
-    (mined, asked, when) = spec.checked[1]
-    assert (len(mined), asked, when) == (1, hc, HEAD + 112)
+    assert spec.checked == [(0, ha, HEAD + 12), (2, hc, HEAD + 112)]
     # Submitted after the first of two heads, gone after the second.
     between = [
         Submit(txs=[a]),
@@ -433,3 +438,22 @@ def test_a_late_submission_may_be_expected_gone(spec: Any) -> None:
     spec.invalid = {spec.checked[-1][1]}
     expect = filled(steps)[-1].expect
     assert expect is not None and expect.not_pending == [spec.after[-1][1]]
+
+
+def test_a_head_records_the_block_after_it(spec: Any) -> None:
+    """A consumer is told what the pool validates against after a head."""
+    del spec
+    a = transaction(1)
+    steps = filled(
+        [
+            Submit(txs=[a]),
+            Expect(pending=[a]),
+            AdvanceHead(timestamp=HEAD + 40),
+            AdvanceHead(timestamp=HEAD + 90),
+            Expect(pending=[a]),
+        ]
+    )
+    heads = [s.advance_head for s in steps if s.advance_head is not None]
+    assert [
+        (int(h.next_block.number), int(h.next_block.timestamp)) for h in heads
+    ] == [(int(ENV.number) + 1, HEAD + 52), (int(ENV.number) + 2, HEAD + 102)]

@@ -16,6 +16,7 @@ from execution_testing.devp2p.gossip import (
 from execution_testing.fixtures.mempool import (
     FixtureAdvanceHead,
     FixtureExpect,
+    FixtureNextBlock,
     FixturePendingLimit,
     FixtureStep,
 )
@@ -25,6 +26,7 @@ from ..harness import Submission
 from ..plugin import PoolReport
 
 A, B, C = (Bytes(b"\x06" + bytes([n]) * 40) for n in (1, 2, 3))
+NEXT = FixtureNextBlock(number=2, timestamp=112)
 H = {raw: transaction_hash(raw) for raw in (A, B, C)}
 
 
@@ -165,7 +167,9 @@ def expect(
 HEAD_MOVES = [
     FixtureStep(submit=[A, B]),
     expect(pending=[A, B]),
-    FixtureStep(advance_head=FixtureAdvanceHead(timestamp=100)),
+    FixtureStep(
+        advance_head=FixtureAdvanceHead(timestamp=100, next_block=NEXT)
+    ),
     expect(pending=[B], not_pending=[A]),
 ]
 """A is dropped by the new head; B, the control, stays."""
@@ -286,7 +290,9 @@ def test_replay_hands_the_block_to_the_client(
         FixtureStep(submit=[A, B]),
         expect(pending=[A, B]),
         FixtureStep(
-            advance_head=FixtureAdvanceHead(timestamp=100, transactions=[C])
+            advance_head=FixtureAdvanceHead(
+                timestamp=100, next_block=NEXT, transactions=[C]
+            )
         ),
         expect(pending=[B], not_pending=[A]),
     ]
@@ -314,7 +320,9 @@ MINED = [
     FixtureStep(submit=[A, B, C]),
     expect(pending=[A, B, C]),
     FixtureStep(
-        advance_head=FixtureAdvanceHead(timestamp=100, transactions=[A])
+        advance_head=FixtureAdvanceHead(
+            timestamp=100, next_block=NEXT, transactions=[A]
+        )
     ),
     expect(pending=[C], not_pending=[A, B]),
 ]
@@ -440,7 +448,9 @@ def test_a_block_is_judged_by_all_its_transactions(
         FixtureStep(submit=[A, B]),
         expect(pending=[A, B]),
         FixtureStep(
-            advance_head=FixtureAdvanceHead(timestamp=100, transactions=[C, C])
+            advance_head=FixtureAdvanceHead(
+                timestamp=100, next_block=NEXT, transactions=[C, C]
+            )
         ),
         expect(pending=[B], not_pending=[A]),
     ]

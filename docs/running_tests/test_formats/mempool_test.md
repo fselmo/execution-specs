@@ -46,8 +46,8 @@ A hash returned by `eth_sendRawTransaction` is not evidence of a `true` outcome,
 A test of a rule that depends on other pooled transactions, or on a head that moves, has [`steps`](#-steps-listfixturestep) in place of `txbytes` and `broadcast`. Perform them in order, on one pool:
 
 1. For a [`submit`](#-submit-listbytes) step, submit each transaction to the pool as a remote transaction, in order.
-2. For an [`advanceHead`](#-advancehead-fixtureadvancehead) step, make a block stamped `timestamp` that holds exactly `transactions`, in order, the new head, and let the pool process it. The transactions need not have been in the pool.
-3. For an [`expect`](#-expect-fixtureexpect) step, read the pool. As for a single transaction, the pool validates against the block after its head: after an `advanceHead`, that block is stamped 12 seconds after the new head's `timestamp`.
+2. For an [`advanceHead`](#-advancehead-fixtureadvancehead) step, make a block stamped `timestamp` that holds exactly `transactions`, in order, the new head, and let the pool process it. The transactions need not have been in the pool. Every one of them is valid in that block and succeeds; a consumer whose block differs has not reached the state the later steps assume.
+3. For an [`expect`](#-expect-fixtureexpect) step, read the pool. As for a single transaction, the pool validates against the block after its head: after an `advanceHead`, that block is the step's [`nextBlock`](#-nextblock-fixturenextblock).
     - If a transaction in `pending` is not executable (pending), fail the test.
     - If a transaction in `notPending` is executable (pending), fail the test.
     - If more than `maxPending` of the transactions of an entry in `limits` are executable (pending), fail the test.
@@ -139,6 +139,10 @@ Timestamp of the new head block.
 #### - `transactions`: `List[`[`Bytes`](./common_types.md#bytes)`]`
 
 Transactions of the new head block, in order. Empty for an empty block.
+
+#### - `nextBlock`: [`FixtureNextBlock`](#fixturenextblock)
+
+Values of the block after the new head, as the new head's gas and blob gas make them. The pool validates against it until the next `advanceHead`.
 
 ### `FixtureExpect`
 
