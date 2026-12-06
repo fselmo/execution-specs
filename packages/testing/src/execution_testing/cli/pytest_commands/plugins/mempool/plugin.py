@@ -77,8 +77,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         type=Path,
         default=None,
         help=(
-            "Directory of filled `mempool_test` fixtures. Those with "
-            "`steps` are replayed against every client."
+            "Directory of filled `mempool_test` fixtures, replayed "
+            "against every client."
         ),
     )
     group.addoption(
@@ -178,7 +178,7 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
             scope="module",
         )
     if "mempool_fixture" in metafunc.fixturenames:
-        fixtures = stepped_fixtures(config.getoption("mempool_fixtures"))
+        fixtures = mempool_fixtures(config.getoption("mempool_fixtures"))
         metafunc.parametrize(
             "mempool_fixture", list(fixtures.values()), ids=list(fixtures)
         )
@@ -189,9 +189,9 @@ def fixture_id(name: str) -> str:
     return name.split("::")[-1].removeprefix("test_")
 
 
-def stepped_fixtures(directory: Optional[Path]) -> Dict[str, MempoolFixture]:
+def mempool_fixtures(directory: Optional[Path]) -> Dict[str, MempoolFixture]:
     """
-    Return the fixtures with steps under `directory`, by a short id.
+    Return the mempool fixtures under `directory`, by a short id.
 
     No directory gives none; a directory without any is refused, since
     it is more likely a wrong path than a wish to run nothing.
@@ -204,7 +204,8 @@ def stepped_fixtures(directory: Optional[Path]) -> Dict[str, MempoolFixture]:
         if not isinstance(content, dict):
             continue
         for name, raw in content.items():
-            if not isinstance(raw, dict) or not raw.get("steps"):
+            if not isinstance(raw, dict) or "mempoolRuleset" not in raw:
+                # Not a mempool fixture: another format's, or an index.
                 continue
             short = fixture_id(name)
             if short in found:
@@ -212,7 +213,7 @@ def stepped_fixtures(directory: Optional[Path]) -> Dict[str, MempoolFixture]:
             found[short] = MempoolFixture.model_validate(raw)
     if not found:
         raise pytest.UsageError(
-            f"--mempool-fixtures {directory} holds no fixture with steps"
+            f"--mempool-fixtures {directory} holds no mempool fixture"
         )
     return found
 
@@ -532,6 +533,7 @@ class PoolGroup:
         fork = fixture.network
         chain_id = int(fixture.config.chain_id)
         warm_up, warm_up_accounts = warm_up_transactions(chain_id)
+        canary = warm_up.pop()
         base = Alloc.merge(
             Alloc.model_validate(
                 fixture.pre.model_dump(mode="json", by_alias=True)
@@ -566,6 +568,7 @@ class PoolGroup:
             genesis,
             self.lane,
             chain_id,
+            canary,
         )
         record: Dict[str, Any] = dict(
             client=self.client_type.name, test=f"warm_up_{self.started}"

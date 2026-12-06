@@ -167,14 +167,14 @@ def test_expect_outcome(
     )
 
 
-def test_stepped_fixtures_are_found_by_a_short_id(tmp_path: Path) -> None:
-    """Fixtures without steps are left out; no directory gives none."""
-    assert plugin.stepped_fixtures(None) == {}
-    (tmp_path / "empty.json").write_text(
+def test_mempool_fixtures_are_found_by_a_short_id(tmp_path: Path) -> None:
+    """Other formats' files are left out; no directory gives none."""
+    assert plugin.mempool_fixtures(None) == {}
+    (tmp_path / "other.json").write_text(
         '{"a::test_one[x]": {"txbytes": "0x"}}'
     )
-    with pytest.raises(pytest.UsageError, match="no fixture with steps"):
-        plugin.stepped_fixtures(tmp_path)
+    with pytest.raises(pytest.UsageError, match="no mempool fixture"):
+        plugin.mempool_fixtures(tmp_path)
     assert plugin.fixture_id("tests/a.py::test_one[fork_Bogota]") == (
         "one[fork_Bogota]"
     )
@@ -187,4 +187,5 @@ def test_warm_up_transactions_bring_their_accounts() -> None:
     assert not set(transactions) & set(harness.warm_up_transactions(7)[0])
     assert len(transactions) == harness.WARM_UP_COUNT == len(set(transactions))
     assert len(accounts) == harness.WARM_UP_COUNT + 1
-    assert all(raw[0] == 0x06 for raw in transactions)
+    # Plain transfers: of no fork's new transaction type.
+    assert all(raw[0] == 0x02 for raw in transactions)

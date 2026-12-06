@@ -8,14 +8,15 @@ not tell. It is skipped only when the client cannot perform a step.
 """
 
 import time
-from typing import Any, Dict, NoReturn, Optional, Sequence, Set
+from typing import Any, Dict, List, NoReturn, Optional, Sequence, Set
 
 import pytest
 
-from execution_testing.base_types import Hash
+from execution_testing.base_types import Bytes, Hash
 from execution_testing.devp2p.gossip import GossipPeer, transaction_hash
 from execution_testing.devp2p.protocol import ProtocolError
 from execution_testing.fixtures import MempoolFixture
+from execution_testing.fixtures.mempool import FixtureExpect, FixtureStep
 
 from .harness import (
     AS_EXPECTED,
@@ -58,6 +59,36 @@ def rechecking(
     )
 
 
+def steps_of(fixture: MempoolFixture, canary: Bytes) -> List[FixtureStep]:
+    """
+    Return the steps of a fixture, also of one that has a single
+    transaction and whether it is broadcast.
+
+    For a transaction that must not be broadcast, `canary` is sent
+    after it and expected pending: without it, an observer that saw
+    nothing could not tell a refusal from its own blindness. It shows
+    less than a control of the fixture's own would: a client that
+    refuses every transaction of that kind passes too.
+    """
+    if fixture.steps is not None:
+        return fixture.steps
+    assert fixture.transaction is not None and fixture.broadcast is not None
+    tested = transaction_hash(fixture.transaction)
+    if fixture.broadcast:
+        return [
+            FixtureStep(submit=[fixture.transaction]),
+            FixtureStep(expect=FixtureExpect(pending=[tested])),
+        ]
+    return [
+        FixtureStep(submit=[fixture.transaction, canary]),
+        FixtureStep(
+            expect=FixtureExpect(
+                pending=[transaction_hash(canary)], not_pending=[tested]
+            )
+        ),
+    ]
+
+
 def inconclusive(
     pool_report: PoolReport, record: Dict[str, Any], why: str
 ) -> NoReturn:
@@ -85,8 +116,7 @@ def fixture_steps(
     record: Dict[str, Any],
     fixture: MempoolFixture,
 ) -> None:
-    """Replay a fixture's steps on a client of its own, adding to `record`."""
-    assert fixture.steps, "the fixture has no steps"
+    """Replay a fixture on a client of its own, adding to `record`."""
     client = pool_group.start(fixture)
     about = fixture.info.get("mempool")
     record["rules"] = about.get("rules") if isinstance(about, dict) else None
@@ -98,7 +128,7 @@ def fixture_steps(
         held_before: Set[Hash] = set()
         head_at: Optional[float] = None
         seen = AS_EXPECTED
-        for index, step in enumerate(fixture.steps):
+        for index, step in enumerate(steps_of(fixture, client.canary)):
             if step.submit is not None:
                 for raw in step.submit:
                     side = Side(client.submit(raw))
