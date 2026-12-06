@@ -1,12 +1,12 @@
 """
-Pytest plugin: EIP-8141 public mempool rules against live clients.
+Pytest plugin: mempool fixtures with steps, replayed against live clients.
 
-Each client hive offers is started once per module and shared by the
-tests of that module; a peer observes its pool for the whole time. The
-outcome of every test is also written to `--pool-report`, because the
-table of outcomes per rule and client is the result, more than the
-count of passes. A test that ends without a row of its own, however it
-ends, is given one.
+Every fixture gets a client of its own for each client type hive
+offers, started on the fixture's head; a peer observes its pool for the
+whole time. The outcome of every test is also written to
+`--pool-report`, because the table of outcomes per fixture and client
+is the result, more than the count of passes. A test that ends without
+a row of its own, however it ends, is given one.
 """
 
 import json
@@ -32,8 +32,15 @@ from .harness import (
     warm_up_transactions,
 )
 
+HEAD_FIELDS_NOT_APPLIED = ("gas_used", "blob_gas_used")
+"""
+What a fixture says of its head that a client's genesis is not given.
+Measured on bogota-devnet-2 images: Nethermind does not start on a
+genesis that used blob gas, and Nethermind and reth start on another
+genesis than the one given when it used gas.
+"""
 ROW_MARK = "pool_row"
-"""`MAX_VERIFY_GAS` in the EIP text (EIPs 66cf1f2ba4)."""
+"""Marker that names the table row of a test that replays no fixture."""
 
 ERROR = "ERROR"
 FAILED = "FAILED"
@@ -403,6 +410,11 @@ class PoolReport:
         recheck_wait: float,
     ) -> None:
         """Start an empty report in `directory` for a run of `clients`."""
+        if not 0 <= recheck_wait < float("inf"):
+            raise pytest.UsageError(
+                f"--pool-recheck-wait is {recheck_wait}, not a number of "
+                "seconds from zero up"
+            )
         directory.mkdir(parents=True, exist_ok=True)
         self.directory = directory
         self.lane = lane
@@ -453,9 +465,12 @@ class PoolReport:
         )
         lines = [
             f"Submitted by: {self.lane}.",
+            "Seconds given to re-check after a new head: "
+            f"{self.recheck_wait}.",
             f"Rule sets of the fixtures: {', '.join(rulesets) or 'none'}.",
             "Not applied to the clients: the fixtures' pool `policy`, and "
-            "the gas their head used (the next base fee is lower).",
+            "the gas and blob gas their head used (the next block's fees "
+            "may be lower).",
             "",
             "| test | " + " | ".join(cell(c) for c in clients) + " |",
             "|---|" + "---|" * len(clients),
@@ -529,18 +544,19 @@ class PoolGroup:
                 f"the fixture's head has number {fixture.head.number}: a "
                 "client starts on a genesis"
             )
-        # Everything the fixture says of its head but the gas it used:
-        # a genesis that used gas is one some clients refuse to start
-        # on. The table says so, since the next block's base fee is
-        # then below the fixture's.
-        genesis = genesis.copy(
-            **{
-                name: getattr(fixture.head, name)
-                for name in type(fixture.head).model_fields
-                if getattr(fixture.head, name) is not None
-                and name != "gas_used"
-            }
-        )
+        # Everything the fixture says of its head but the gas it used.
+        # The table says so, since the next block's fees can then be
+        # below the fixture's.
+        applied = {
+            name: getattr(fixture.head, name)
+            for name in type(fixture.head).model_fields
+            if getattr(fixture.head, name) is not None
+            and name not in HEAD_FIELDS_NOT_APPLIED
+        }
+        unknown = set(applied) - set(type(genesis).model_fields)
+        if unknown:
+            raise ValueError(f"a genesis header has no {sorted(unknown)}")
+        genesis = genesis.copy(**applied)
         client = PoolClient(
             self.hive_test,
             self.client_type,
@@ -575,7 +591,7 @@ def pool_group(
     client_type: ClientType,
     pool_report: PoolReport,
 ) -> Generator[PoolGroup, None, None]:
-    """Share one client of each type among the tests of a module."""
+    """Return what starts the clients of one type, one per fixture."""
     group = PoolGroup(
         multi_test_hive_test,
         client_type,

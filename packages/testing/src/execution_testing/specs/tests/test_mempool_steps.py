@@ -40,12 +40,26 @@ def spec(monkeypatch: pytest.MonkeyPatch) -> Any:
     """
     asked: Any = type("Asked", (), {})()
     asked.alone = []
+    asked.checked = []
     asked.after = []
     asked.invalid = set()
 
-    def alone(self: Any, t8n: Any, tx: Any, *rest: Any) -> None:
-        del self, t8n, rest
+    def alone(
+        self: Any,
+        t8n: Any,
+        tx: Any,
+        fork: Any,
+        env: Any,
+        pre_alloc: Any,
+        blocks: Any = (),
+    ) -> None:
+        del self, t8n, fork, pre_alloc
+        when = int(env.timestamp)
         asked.alone.append(tx.hash)
+        asked.checked.append(([b.hash for b in blocks], tx.hash, when))
+        late = bool(blocks) or when != int(ENV.timestamp)
+        if late and (tx.hash in asked.invalid) != (tx.error is not None):
+            raise AssertionError("the specification disagrees about its error")
 
     def after(
         self: Any,
@@ -382,9 +396,10 @@ def test_a_submission_after_a_head_is_judged_after_it(spec: Any) -> None:
         Submit(txs=[c]),
     ]
     steps = filled([*late, Expect(pending=[a, c])])
-    hc = hash_of(steps, 4, 0)
-    assert spec.alone == [hash_of(steps, 0, 0)]
-    (mined, asked, when) = spec.after[0]
+    ha, hc = hash_of(steps, 0, 0), hash_of(steps, 4, 0)
+    assert spec.alone == [ha, hc]
+    assert spec.checked[0] == ([], ha, HEAD + 12)
+    (mined, asked, when) = spec.checked[1]
     assert (len(mined), asked, when) == (1, hc, HEAD + 112)
     # Submitted after the first of two heads, gone after the second.
     between = [
@@ -397,7 +412,7 @@ def test_a_submission_after_a_head_is_judged_after_it(spec: Any) -> None:
     with pytest.raises(AssertionError, match="expected pending before it"):
         filled([*between, Expect(pending=[a], not_pending=[d])])
     spec.invalid = {hc}
-    with pytest.raises(AssertionError, match="submitted after a new head"):
+    with pytest.raises(AssertionError, match="disagrees about its error"):
         filled([*late, Expect(pending=[a])])
 
 
@@ -413,8 +428,8 @@ def test_a_late_submission_may_be_expected_gone(spec: Any) -> None:
         Expect(pending=[a], not_pending=[stale]),
     ]
     # The specification has to agree that it is invalid by then.
-    with pytest.raises(AssertionError, match="submitted after a new head"):
+    with pytest.raises(AssertionError, match="disagrees about its error"):
         filled(steps)
-    spec.invalid = {spec.after[-1][1]}
+    spec.invalid = {spec.checked[-1][1]}
     expect = filled(steps)[-1].expect
     assert expect is not None and expect.not_pending == [spec.after[-1][1]]

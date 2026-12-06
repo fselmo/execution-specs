@@ -12,34 +12,51 @@ the reports gives the table of a single run in less time:
 import json
 import sys
 from pathlib import Path
-from typing import List, Sequence
+from typing import Any, Dict, List, Sequence, Set, Tuple
 
 from .plugin import PoolReport
+
+LANE = "Submitted by: "
+WAIT = "Seconds given to re-check after a new head: "
+
+
+def said(table: List[str], start: str) -> str:
+    """Return what the table's line that starts with `start` says."""
+    (line,) = [line for line in table if line.startswith(start)]
+    return line.removeprefix(start).removesuffix(".")
 
 
 def merge(out: Path, reports: Sequence[Path]) -> None:
     """Write to `out` the rows of every report and the table of all."""
-    lanes = set()
+    if len({report.resolve() for report in reports}) != len(reports):
+        raise ValueError("a report is named twice")
+    settings: Set[Tuple[str, str]] = set()
     clients: List[str] = []
-    rows = []
+    rows: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str]] = set()
     for report in reports:
-        lines = (report / "results.jsonl").read_text().splitlines()
-        table = report / "table.md"
-        if not table.exists():
+        table_file = report / "table.md"
+        if not table_file.exists():
             # A run writes its table last: this one did not finish.
             raise ValueError(f"{report} holds no table: the run is not over")
-        lanes.add(table.read_text().splitlines()[0])
-        for line in lines:
+        table = table_file.read_text().splitlines()
+        settings.add((said(table, LANE), said(table, WAIT)))
+        # The clients a run was for, also those it wrote no row for.
+        (header,) = [line for line in table if line.startswith("| test |")]
+        for client in header.strip("|").split("|")[1:]:
+            if client.strip() not in clients:
+                clients.append(client.strip())
+        for line in (report / "results.jsonl").read_text().splitlines():
             row = json.loads(line)
-            if row["client"] not in clients:
-                clients.append(row["client"])
+            key = (row["client"], row["test"])
+            if key in seen and not row["test"].startswith("warm_up_"):
+                raise ValueError(f"two reports hold a row for {key}")
             rows.append(row)
-    if len(lanes) != 1:
-        raise ValueError(f"the reports differ in how they submitted: {lanes}")
-    (lane,) = lanes
-    merged = PoolReport(
-        out, clients, lane.removeprefix("Submitted by: ").removesuffix("."), 0
-    )
+        seen |= {(row["client"], row["test"]) for row in rows}
+    if len(settings) != 1:
+        raise ValueError(f"the reports were not run alike: {sorted(settings)}")
+    ((lane, wait),) = settings
+    merged = PoolReport(out, clients, lane, float(wait))
     for row in rows:
         merged.add(**row)
     merged.close()
