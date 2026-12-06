@@ -49,7 +49,12 @@ class FixtureAdvanceHead(CamelModel):
 
     timestamp: ZeroPaddedHexNumber
     transactions: List[Bytes] = Field(default_factory=list)
-    """The transactions of the block, in order; none for an empty block."""
+    """
+    The transactions of the block, in order; none for an empty block.
+    Every one of them is valid in it and succeeds.
+    """
+    next_block: FixtureNextBlock
+    """The block after the new head, which the pool then validates against."""
 
 
 class FixturePendingLimit(CamelModel):
