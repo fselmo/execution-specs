@@ -111,7 +111,7 @@ def test_unwilling(suite, unwilling, client_type):
 
 @pytest.mark.pool_row("row_then_fail")
 def test_row_then_fail(suite, pool_report, row):
-    pool_report.add(outcome="OVER-LIMIT", **row)
+    pool_report.add(outcome="HELD-FORBIDDEN", **row)
     assert False, "late"
 
 
@@ -162,7 +162,7 @@ GETH_ROWS: List[Tuple[str, str, Any, Any]] = [
     # Only the test's own judgment is a failure; a fixture's is an error.
     ("unsound", "ERROR", "setup", "AssertionError: bad fixture assert False"),
     ("unwilling", "SKIPPED", "setup", "Skipped: not today"),
-    ("row_then_fail", "OVER-LIMIT", None, None),
+    ("row_then_fail", "HELD-FORBIDDEN", None, None),
     ("row_then_skip", "STRICTER", None, None),
     ("warm_up_0", "TOOK-1", None, None),
     (
@@ -241,10 +241,8 @@ FAILING_OUTCOMES = [
     "ERROR",
     "FAILED",
     "INCONCLUSIVE",
-    "ANNOUNCED-FORBIDDEN",
-    "SERVED-FORBIDDEN",
-    "TWIN-UNSEEN",
-    "OVER-LIMIT",
+    "HELD-FORBIDDEN",
+    "MISSING-PENDING",
 ]
 
 AFTER_A_ROW = """
@@ -291,7 +289,7 @@ def test_judged_after(pool_report, row):
 def test_other_rows(pool_report, row):
     pool_report.add(outcome="KEPT", **row)
     pool_report.add(
-        client=row["client"], test="warm_up_0", outcome="OVER-LIMIT"
+        client=row["client"], test="warm_up_0", outcome="HELD-FORBIDDEN"
     )
     raise RuntimeError("rpc")
 
@@ -351,7 +349,7 @@ def test_a_failure_after_a_row_that_hides_it_gets_a_row(
         ),
         # A failing row of another test does not stand in for this one.
         ("other_rows", "KEPT", None, None),
-        ("warm_up_0", "OVER-LIMIT", None, None),
+        ("warm_up_0", "HELD-FORBIDDEN", None, None),
         ("other_rows", "ERROR", "call", "RuntimeError: rpc"),
         ("skip_after", "EVICTED-VALID", None, None),
         ("skip_after", *left),

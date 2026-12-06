@@ -181,6 +181,13 @@ UNDER_A_LIMIT = [
 ]
 
 
+def seen_in(row: Dict[str, Any]) -> str:
+    """Return what the replay saw, having checked the outcome it gave."""
+    seen = row.get("seen", harness.AS_EXPECTED)
+    assert row["outcome"] == harness.OUTCOME_OF[seen]
+    return str(seen)
+
+
 def replay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -223,27 +230,27 @@ def replay(
         # So does a pool that serves nothing while it re-checks.
         (HEAD_MOVES, dict(evict=[A], blank=3), harness.AS_EXPECTED, "pass"),
         (HEAD_MOVES, dict(), harness.SERVED_FORBIDDEN, "fail"),
-        (HEAD_MOVES, dict(evict=[A, B]), harness.POOL_EMPTIED, "skip"),
+        (HEAD_MOVES, dict(evict=[A, B]), harness.POOL_EMPTIED, "fail"),
         (
             HEAD_MOVES,
             dict(evict=[A], wrong_block=True),
             harness.WRONG_BLOCK,
             "skip",
         ),
-        (HEAD_MOVES, dict(refuse=[A]), harness.NOT_ADMITTED, "skip"),
-        (HEAD_MOVES, dict(lose=[B]), harness.INCONCLUSIVE, "fail"),
-        (HEAD_MOVES, dict(dead=True), harness.INCONCLUSIVE, "fail"),
+        (HEAD_MOVES, dict(refuse=[A]), harness.NOT_ADMITTED, "fail"),
+        (HEAD_MOVES, dict(lose=[B]), harness.UNREADABLE, "fail"),
+        (HEAD_MOVES, dict(dead=True), harness.UNREADABLE, "fail"),
         (BESIDE_A_CONTROL, dict(refuse=[A]), harness.AS_EXPECTED, "pass"),
         (BESIDE_A_CONTROL, dict(), harness.ANNOUNCED_FORBIDDEN, "fail"),
         (BESIDE_A_CONTROL, dict(silent=[A]), harness.SERVED_FORBIDDEN, "fail"),
-        (BESIDE_A_CONTROL, dict(refuse=[A, B]), harness.NOT_ADMITTED, "skip"),
+        (BESIDE_A_CONTROL, dict(refuse=[A, B]), harness.NOT_ADMITTED, "fail"),
         (
             BESIDE_A_CONTROL,
             dict(refuse=[A], silent=[B]),
             harness.TWIN_UNSEEN,
             "fail",
         ),
-        (BESIDE_A_CONTROL, dict(lose=[A]), harness.INCONCLUSIVE, "fail"),
+        (BESIDE_A_CONTROL, dict(lose=[A]), harness.UNREADABLE, "fail"),
         (UNDER_A_LIMIT, dict(refuse=[B]), harness.AS_EXPECTED, "pass"),
         (UNDER_A_LIMIT, dict(refuse=[A, B]), harness.AS_EXPECTED, "pass"),
         (UNDER_A_LIMIT, dict(), harness.OVER_LIMIT, "fail"),
@@ -259,7 +266,7 @@ def test_replay(
 ) -> None:
     """A fixture's steps end in the outcome the client's behavior earns."""
     played = replay(tmp_path, monkeypatch, steps, **script)
-    assert (played.row["outcome"], played.end) == (outcome, end)
+    assert (seen_in(played.row), played.end) == (outcome, end)
     assert played.row["rules"] == ["A_RULE"]
 
 
@@ -297,9 +304,9 @@ def test_replay_hands_the_block_to_the_client(
             evict=[A],
             block_status=status,
         )
-        assert (played.row["outcome"], played.end) == (
+        assert (seen_in(played.row), played.end) == (
             harness.BLOCK_FAILED,
-            "skip",
+            "fail",
         )
 
 
@@ -325,7 +332,7 @@ MINED = [
         (
             dict(evict=[A, B], block_status=None),
             harness.BLOCK_UNCONFIRMED,
-            "skip",
+            "fail",
         ),
     ],
 )
@@ -338,7 +345,7 @@ def test_replay_judges_beside_a_mined_transaction(
 ) -> None:
     """A transaction the block took does not hide one still held."""
     played = replay(tmp_path, monkeypatch, MINED, **script)
-    assert (played.row["outcome"], played.end) == (outcome, end)
+    assert (seen_in(played.row), played.end) == (outcome, end)
 
 
 def test_replay_records_when_the_pool_agreed_with_the_head(
@@ -356,7 +363,7 @@ def test_replay_records_when_the_pool_agreed_with_the_head(
     assert played.row["ruleset"] == "a-ruleset"
     clock = iter(range(0, 10_000, 3))
     played = replay(tmp_path / "never", monkeypatch, HEAD_MOVES)
-    assert played.row["outcome"] == harness.SERVED_FORBIDDEN
+    assert seen_in(played.row) == harness.SERVED_FORBIDDEN
     assert played.row["steps"][-1]["settled_after"] is None
 
 
@@ -365,8 +372,16 @@ def test_the_table_names_the_rule_sets(tmp_path: Path) -> None:
     report = PoolReport(tmp_path, ["geth"], "rpc", 8.0)
     report.add(client="geth", test="one", outcome="KEPT", ruleset="b-rules")
     report.add(client="geth", test="two", outcome="KEPT", ruleset="a-rules")
+    report.add(
+        client="geth",
+        test="three",
+        outcome=harness.MISSING_PENDING,
+        seen=harness.NOT_ADMITTED,
+    )
     report.close()
-    said = (tmp_path / "table.md").read_text().split("\n\n")[0]
+    table = (tmp_path / "table.md").read_text()
+    assert f"| three | MISSING-PENDING ({harness.NOT_ADMITTED}) |" in table
+    said = table.split("\n\n")[0]
     assert "Rule sets of the fixtures: a-rules, b-rules." in said
     assert "Seconds given to re-check after a new head: 8.0." in said
     assert "policy" in said and "blob gas their head used" in said
@@ -386,11 +401,11 @@ def test_the_wait_given_is_the_wait_used(
 ) -> None:
     """With no time to re-check, a pool that lags is caught lagging."""
     played = replay(tmp_path, monkeypatch, HEAD_MOVES, evict=[A], lag=3)
-    assert played.row["outcome"] == harness.AS_EXPECTED
+    assert seen_in(played.row) == harness.AS_EXPECTED
     played = replay(
         tmp_path / "none", monkeypatch, HEAD_MOVES, wait=0, evict=[A], lag=3
     )
-    assert played.row["outcome"] == harness.SERVED_FORBIDDEN
+    assert seen_in(played.row) == harness.SERVED_FORBIDDEN
 
 
 def test_a_row_names_every_submission_not_taken(
@@ -399,10 +414,10 @@ def test_a_row_names_every_submission_not_taken(
     """Also one no `expect` names, and one that never arrived."""
     steps = [FixtureStep(submit=[A, B, C]), expect(pending=[A])]
     played = replay(tmp_path, monkeypatch, steps, refuse=[B], lose=[C])
-    assert played.row["outcome"] == harness.AS_EXPECTED
+    assert seen_in(played.row) == harness.AS_EXPECTED
     assert played.row["not_taken"] == {"refused": 1, "lost": 1}
     played = replay(tmp_path / "lost", monkeypatch, steps, lose=[A])
-    assert played.row["outcome"] == harness.INCONCLUSIVE
+    assert seen_in(played.row) == harness.UNREADABLE
     assert played.row["not_taken"] == {"lost": 1}
 
 
@@ -430,4 +445,4 @@ def test_a_block_is_judged_by_all_its_transactions(
         expect(pending=[B], not_pending=[A]),
     ]
     played = replay(tmp_path, monkeypatch, steps, evict=[A], statuses=statuses)
-    assert played.row["outcome"] == outcome
+    assert seen_in(played.row) == outcome

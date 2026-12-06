@@ -83,25 +83,52 @@ How a transaction is handed to the client: over
 """
 SENT_AS_PEER = "sent as a peer"
 
-ANNOUNCED_FORBIDDEN = "ANNOUNCED-FORBIDDEN"
-SERVED_FORBIDDEN = "SERVED-FORBIDDEN"
-BOTH_SILENT = "BOTH-SILENT"
-TWIN_UNSEEN = "TWIN-UNSEEN"
-INCONCLUSIVE = "INCONCLUSIVE"
-
-OVER_LIMIT = "OVER-LIMIT"
-POOL_EMPTIED = "POOL-EMPTIED"
-NOT_ADMITTED = "NOT-ADMITTED"
 NEVER_ANNOUNCED = "NEVER-ANNOUNCED"
 
-FAILING = (
-    ANNOUNCED_FORBIDDEN,
-    SERVED_FORBIDDEN,
-    OVER_LIMIT,
-    TWIN_UNSEEN,
-    INCONCLUSIVE,
-)
-"""Outcomes of an `expect` step that fail its test."""
+AS_EXPECTED = "AS-EXPECTED"
+HELD_FORBIDDEN = "HELD-FORBIDDEN"
+"""The client holds a transaction expected absent, or too many of a group."""
+MISSING_PENDING = "MISSING-PENDING"
+"""The client does not hold a transaction expected pending."""
+INCONCLUSIVE = "INCONCLUSIVE"
+"""The run could not tell what the client holds."""
+UNSUPPORTED = "UNSUPPORTED"
+"""The client cannot perform a step of the fixture."""
+
+FAILING = (HELD_FORBIDDEN, MISSING_PENDING, INCONCLUSIVE)
+"""
+Outcomes that fail a test. A missing pending transaction fails even
+though no rule obliges a client to take it: the fixture expects it, and
+a client that takes nothing would otherwise pass for one never tested.
+"""
+
+ANNOUNCED_FORBIDDEN = "announced a transaction expected absent"
+SERVED_FORBIDDEN = "returned by hash a transaction expected absent"
+OVER_LIMIT = "holds more of a group than its limit"
+NOT_ADMITTED = "refused a transaction expected pending"
+TWIN_UNSEEN = "accepted a transaction expected pending, never showed it"
+BOTH_SILENT = "never showed a transaction expected pending"
+POOL_EMPTIED = "dropped a transaction expected to stay pending"
+UNREADABLE = "a submission never arrived, or the observer got no answer"
+WRONG_BLOCK = "did not build the block a step asked for"
+BLOCK_FAILED = "a transaction of a step's block did not succeed"
+BLOCK_UNCONFIRMED = "no receipt status for a transaction of a step's block"
+
+OUTCOME_OF = {
+    AS_EXPECTED: AS_EXPECTED,
+    ANNOUNCED_FORBIDDEN: HELD_FORBIDDEN,
+    SERVED_FORBIDDEN: HELD_FORBIDDEN,
+    OVER_LIMIT: HELD_FORBIDDEN,
+    NOT_ADMITTED: MISSING_PENDING,
+    TWIN_UNSEEN: MISSING_PENDING,
+    BOTH_SILENT: MISSING_PENDING,
+    POOL_EMPTIED: MISSING_PENDING,
+    UNREADABLE: INCONCLUSIVE,
+    BLOCK_FAILED: INCONCLUSIVE,
+    BLOCK_UNCONFIRMED: INCONCLUSIVE,
+    WRONG_BLOCK: UNSUPPORTED,
+}
+"""The outcome of a test, by what was seen at the step that ended it."""
 
 OBSERVER_ERRORS = (ObserverDeadError, ObserverBlindError, ProtocolError)
 """Raised when the observer cannot say what the client did."""
@@ -197,15 +224,6 @@ class Side:
     sighted_after: Optional[float] = None
 
 
-AS_EXPECTED = "AS-EXPECTED"
-WRONG_BLOCK = "WRONG-BLOCK"
-"""The client did not build the block a fixture step asked for."""
-BLOCK_FAILED = "BLOCK-TX-FAILED"
-"""A transaction of a fixture step's block did not succeed."""
-BLOCK_UNCONFIRMED = "BLOCK-TX-UNCONFIRMED"
-"""The client did not say whether a transaction of the block succeeded."""
-
-
 def expect_outcome(
     pending: Sequence[Side],
     not_pending: Sequence[Side],
@@ -213,7 +231,8 @@ def expect_outcome(
     held_before: Sequence[Hash] = (),
 ) -> str:
     """
-    Name what was seen at one `expect` step of a fixture.
+    Say what was seen at one `expect` step of a fixture: `AS_EXPECTED`
+    or one of the keys of `OUTCOME_OF`.
 
     A side expected pending shows the observer could see; one expected
     absent, or bounded by a limit, must not be held. `held_before` are
@@ -226,7 +245,7 @@ def expect_outcome(
         *(s for _, group in limits for s in group),
     ]
     if any(side.submission.failed for side in sides):
-        return INCONCLUSIVE
+        return UNREADABLE
 
     def announced(side: Side) -> bool:
         return bool(side.announced) and side.submission.hash not in held_before
@@ -242,7 +261,7 @@ def expect_outcome(
             return OVER_LIMIT
     for side in pending:
         if side.served is None:
-            return INCONCLUSIVE
+            return UNREADABLE
         if side.submission.hash in held_before:
             if not side.served:
                 return POOL_EMPTIED
@@ -254,7 +273,7 @@ def expect_outcome(
             return BOTH_SILENT
         if answer.error is not None:
             return NOT_ADMITTED
-        return TWIN_UNSEEN if answer.reply is not None else INCONCLUSIVE
+        return TWIN_UNSEEN if answer.reply is not None else UNREADABLE
     return AS_EXPECTED
 
 

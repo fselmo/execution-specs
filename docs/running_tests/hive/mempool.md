@@ -38,26 +38,17 @@ Options:
 
 `report/table.md` has one row per fixture and one column per client, under a few lines that say how the run was made. `report/results.jsonl` has the detail of every row: what each `expect` step saw, every submission the client refused or never received (`not_taken`), the receipt status of a block's transactions, and `settled_after`, the seconds from a new head until the pool agreed with it. Before each fixture the client is warmed up with a few eligible transactions of the consumer's own; `results.jsonl` has a `warm_up_N` row for each.
 
-A test fails on these outcomes:
+A row has one of four outcomes, followed by what was seen when it is not the first:
 
-| Outcome | Meaning |
-| --- | --- |
-| `ANNOUNCED-FORBIDDEN` | The client announced a transaction expected not pending. |
-| `SERVED-FORBIDDEN` | The client returned by hash a transaction expected not pending. |
-| `OVER-LIMIT` | The client holds more transactions of a group than its limit. |
-| `TWIN-UNSEEN` | The client accepted a transaction expected pending over RPC, and the observer never saw it. |
-| `INCONCLUSIVE` | The observer could not tell: a submission never arrived, or the peer connection failed. |
+| Outcome | Test | Meaning |
+| --- | --- | --- |
+| `AS-EXPECTED` | passes | The client held what every `expect` step says. |
+| `HELD-FORBIDDEN` | fails | The client announced or returned by hash a transaction expected not pending, or holds more of a group than its limit. |
+| `MISSING-PENDING` | fails | The client does not hold a transaction expected pending: it refused it, accepted it and never showed it, or dropped it. |
+| `INCONCLUSIVE` | fails | The run could not tell: a submission never arrived, the peer connection failed, or a transaction of an `advanceHead` block did not succeed or has no receipt status. |
+| `UNSUPPORTED` | skipped | The client did not build the block an `advanceHead` step asked for. It needs `testing_buildBlockV1`. |
 
-A test is skipped on these, because the step could not be judged. Hive records a skipped test as failed, so read the table, not Hive's pass count:
-
-| Outcome | Meaning |
-| --- | --- |
-| `NOT-ADMITTED` | The client refused a transaction expected pending. Its answer is in the row. |
-| `BOTH-SILENT` | Sent as a peer, a transaction expected pending was never seen. |
-| `POOL-EMPTIED` | A transaction that was pending, and expected to stay, is gone. |
-| `WRONG-BLOCK` | The client did not build the block an `advanceHead` step asked for. It needs `testing_buildBlockV1`. |
-| `BLOCK-TX-FAILED` | A transaction of that block did not succeed. |
-| `BLOCK-TX-UNCONFIRMED` | The client did not say whether a transaction of that block succeeded. |
+`MISSING-PENDING` fails although no rule obliges a client to take a transaction: the fixture expects it, and a client that takes nothing would otherwise pass for one that was never tested. The client's answer is in `results.jsonl`. Hive records a skipped test as failed, so read the table, not Hive's pass count.
 
 A row can also say `ERROR` (the client did not start, or the run broke; the reason is in `results.jsonl`) or `not run`.
 
