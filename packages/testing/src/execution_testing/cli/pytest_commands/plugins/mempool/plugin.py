@@ -200,7 +200,12 @@ def mempool_fixtures(directory: Optional[Path]) -> Dict[str, MempoolFixture]:
         return {}
     found: Dict[str, MempoolFixture] = {}
     for path in sorted(directory.rglob("*.json")):
-        content = json.loads(path.read_text())
+        try:
+            content = json.loads(path.read_text())
+        except ValueError as error:
+            # Not skipped: a fixture that cannot be read is a test
+            # that would silently not run.
+            raise pytest.UsageError(f"{path} is not JSON: {error}") from error
         if not isinstance(content, dict):
             continue
         for name, raw in content.items():

@@ -26,7 +26,7 @@ from ..harness import Submission
 from ..plugin import PoolReport
 
 A, B, C = (Bytes(b"\x06" + bytes([n]) * 40) for n in (1, 2, 3))
-NEXT = FixtureNextBlock(number=2, timestamp=112)
+NEXT = FixtureNextBlock(number=2, timestamp=112, base_fee_per_gas=7)
 CANARY = Bytes(b"\x02" + bytes(40))
 H = {raw: transaction_hash(raw) for raw in (A, B, C)}
 
@@ -90,6 +90,7 @@ class ScriptedClient:
         self.built_from_pool = False
         self.closed = False
         self.canary = CANARY
+        self.head: Dict[str, Optional[int]] = script.get("head", {})
         self.observer = ScriptedObserver(self)
 
     def ensure_observer(self) -> ScriptedObserver:
@@ -123,6 +124,17 @@ class ScriptedClient:
             self.built_from_pool = True
             return [transaction_hash(A)]
         return [transaction_hash(raw) for raw in transactions]
+
+    def head_values(self) -> Dict[str, Optional[int]]:
+        """Return the head the fixtures here are filled with, or scripted."""
+        timestamp, _ = self.advanced[-1]
+        values: Dict[str, Optional[int]] = dict(
+            number=len(self.advanced),
+            timestamp=timestamp,
+            base_fee_per_gas=7,
+            excess_blob_gas=None,
+        )
+        return values | self.head
 
     def receipt_statuses(self, hashes: Sequence[Hash]) -> List[Optional[int]]:
         """Return the scripted status for each transaction of a block."""
@@ -210,6 +222,9 @@ def replay(
     )
     fixture: Any = SimpleNamespace(
         steps=steps,
+        next_block=FixtureNextBlock(
+            number=1, timestamp=12, base_fee_per_gas=7
+        ),
         transaction=script_single[0] if script_single else None,
         broadcast=script_single[1] if script_single else None,
         info={"mempool": {"rules": ["A_RULE"]}},
@@ -493,3 +508,48 @@ def test_replay_of_a_single_transaction(
     assert (seen_in(played.row), played.end) == (seen, end)
     sent = played.client.pool + played.client.refuse + played.client.lose
     assert (CANARY in sent) == (not broadcast)
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        dict(base_fee_per_gas=6),
+        dict(number=5),
+        dict(timestamp=101),
+        dict(base_fee_per_gas=None),
+    ],
+)
+def test_a_head_unlike_the_fixtures_gives_no_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, head: Dict[str, Any]
+) -> None:
+    """What follows was judged with fees and time the client does not have."""
+    played = replay(tmp_path, monkeypatch, HEAD_MOVES, evict=[A], head=head)
+    assert (seen_in(played.row), played.end) == (harness.HEAD_DIFFERS, "fail")
+    (name,) = head
+    assert name in played.row["steps"][-1]["differs"]
+
+
+def test_each_head_is_compared_with_the_block_before_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second head is the block the first step said comes next."""
+    steps = [
+        FixtureStep(submit=[A, B]),
+        expect(pending=[A, B]),
+        FixtureStep(
+            advance_head=FixtureAdvanceHead(timestamp=100, next_block=NEXT)
+        ),
+        FixtureStep(
+            advance_head=FixtureAdvanceHead(timestamp=200, next_block=NEXT)
+        ),
+        expect(pending=[B], not_pending=[A]),
+    ]
+    played = replay(tmp_path, monkeypatch, steps, evict=[A])
+    assert seen_in(played.row) == harness.AS_EXPECTED
+    late = NEXT.copy(base_fee_per_gas=9)
+    steps[2] = FixtureStep(
+        advance_head=FixtureAdvanceHead(timestamp=100, next_block=late)
+    )
+    played = replay(tmp_path / "late", monkeypatch, steps, evict=[A])
+    assert seen_in(played.row) == harness.HEAD_DIFFERS
+    assert played.row["steps"][-1]["step"] == 3

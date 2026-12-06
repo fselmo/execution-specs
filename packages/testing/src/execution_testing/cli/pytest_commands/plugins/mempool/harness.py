@@ -112,6 +112,7 @@ UNREADABLE = "a submission never arrived, or the observer got no answer"
 WRONG_BLOCK = "did not build the block a step asked for"
 BLOCK_FAILED = "a transaction of a step's block did not succeed"
 BLOCK_UNCONFIRMED = "no receipt status for a transaction of a step's block"
+HEAD_DIFFERS = "the new head is not the block the fixture was filled with"
 
 OUTCOME_OF = {
     AS_EXPECTED: AS_EXPECTED,
@@ -125,6 +126,7 @@ OUTCOME_OF = {
     UNREADABLE: INCONCLUSIVE,
     BLOCK_FAILED: INCONCLUSIVE,
     BLOCK_UNCONFIRMED: INCONCLUSIVE,
+    HEAD_DIFFERS: INCONCLUSIVE,
     WRONG_BLOCK: UNSUPPORTED,
 }
 """The outcome of a test, by what was seen at the step that ended it."""
@@ -573,6 +575,20 @@ class PoolClient:
             )
         self._set_head(payload.block_hash)
         return [transaction_hash(bytes(tx)) for tx in payload.transactions]
+
+    def head_values(self) -> Dict[str, Optional[int]]:
+        """Return what the head says of itself that a pool validates by."""
+        head = self.eth.get_block_by_number("latest")
+        assert head is not None
+        return {
+            name: None if head.get(key) is None else int(head[key], 16)
+            for name, key in (
+                ("number", "number"),
+                ("timestamp", "timestamp"),
+                ("base_fee_per_gas", "baseFeePerGas"),
+                ("excess_blob_gas", "excessBlobGas"),
+            )
+        }
 
     def receipt_statuses(self, hashes: Sequence[Hash]) -> List[Optional[int]]:
         """Return the receipt status of each transaction, if it has one."""
