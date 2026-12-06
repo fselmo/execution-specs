@@ -454,7 +454,8 @@ class PoolReport:
         lines = [
             f"Submitted by: {self.lane}.",
             f"Rule sets of the fixtures: {', '.join(rulesets) or 'none'}.",
-            "Not applied to the clients: the fixtures' pool `policy`.",
+            "Not applied to the clients: the fixtures' pool `policy`, and "
+            "the gas their head used (the next base fee is lower).",
             "",
             "| test | " + " | ".join(cell(c) for c in clients) + " |",
             "|---|" + "---|" * len(clients),
@@ -528,13 +529,16 @@ class PoolGroup:
                 f"the fixture's head has number {fixture.head.number}: a "
                 "client starts on a genesis"
             )
-        # Everything the fixture says of its head, the gas it used too:
-        # the next block's base fee follows from it.
+        # Everything the fixture says of its head but the gas it used:
+        # a genesis that used gas is one some clients refuse to start
+        # on. The table says so, since the next block's base fee is
+        # then below the fixture's.
         genesis = genesis.copy(
             **{
                 name: getattr(fixture.head, name)
                 for name in type(fixture.head).model_fields
                 if getattr(fixture.head, name) is not None
+                and name != "gas_used"
             }
         )
         client = PoolClient(

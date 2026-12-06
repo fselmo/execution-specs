@@ -62,23 +62,26 @@ from ..execute.rpc.hive import (
 RPC_START_TIMEOUT = 90.0
 DIAL_TIMEOUT = 30.0
 TWIN_TIMEOUT = 8.0
+"""
+Seconds to wait for a transaction expected pending to reach the
+observer, and by default for a pool to agree with a new head.
+"""
 SEND_TIMEOUT = 30.0
-"""Seconds to wait for the eligible twin to reach the observer."""
 SETTLE = 2.0
 """
-Seconds the observer keeps listening for the forbidden transaction after
-the twin was sighted. The slowest twin measured took 0.164 s.
+Seconds the observer keeps listening for a transaction expected absent
+after the pending ones were sighted.
 """
 FETCH_TIMEOUT = 5.0
 METHOD_NOT_FOUND = -32601
 WARM_UP_WAIT = 2.0
+"""Seconds to wait for each warm-up transaction to be announced."""
 LANES = ("rpc", "peer")
 """
 How a transaction is handed to the client: over
 `eth_sendRawTransaction`, or in full from a second devp2p peer.
 """
 SENT_AS_PEER = "sent as a peer"
-"""Seconds to wait for each warm-up transaction to be announced."""
 
 ANNOUNCED_FORBIDDEN = "ANNOUNCED-FORBIDDEN"
 SERVED_FORBIDDEN = "SERVED-FORBIDDEN"
@@ -198,8 +201,9 @@ AS_EXPECTED = "AS-EXPECTED"
 WRONG_BLOCK = "WRONG-BLOCK"
 """The client did not build the block a fixture step asked for."""
 BLOCK_FAILED = "BLOCK-TX-FAILED"
-BLOCK_UNCONFIRMED = "BLOCK-TX-UNCONFIRMED"
 """A transaction of a fixture step's block did not succeed."""
+BLOCK_UNCONFIRMED = "BLOCK-TX-UNCONFIRMED"
+"""The client did not say whether a transaction of the block succeeded."""
 
 
 def expect_outcome(
