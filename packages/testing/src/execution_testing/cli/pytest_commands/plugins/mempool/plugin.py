@@ -457,9 +457,10 @@ class PoolReport:
             if client not in clients:
                 clients.append(client)
             by_client = rows.setdefault(str(record.get("test", "no test")), {})
-            by_client.setdefault(client, []).append(
-                cell(record.get("outcome", "no outcome"))
-            )
+            said = str(record.get("outcome", "no outcome"))
+            if "seen" in record:
+                said += f" ({record['seen']})"
+            by_client.setdefault(client, []).append(cell(said))
         rulesets = sorted(
             {str(r["ruleset"]) for r in self.records if "ruleset" in r}
         )
