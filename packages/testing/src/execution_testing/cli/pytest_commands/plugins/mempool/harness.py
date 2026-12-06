@@ -48,9 +48,6 @@ from execution_testing.test_types import (
     EOA,
     Account,
     Alloc,
-    Frame,
-    FrameFlag,
-    FrameMode,
     Transaction,
 )
 from execution_testing.vm import Op
@@ -154,7 +151,8 @@ class GenesisChain(Chain):
         return _GenesisHead(self.genesis)
 
 
-WARM_UP_COUNT = 8
+WARM_UP_COUNT = 9
+"""One of them is kept back as the canary of a fixture without steps."""
 WARM_UP_SINK = Address(0x9C01_0000_0000_0000_0000_0000_0000_0000_0000_0001)
 WARM_UP_KEY = 0x9C01 << 64
 
@@ -163,8 +161,11 @@ def warm_up_transactions(
     chain_id: int,
 ) -> Tuple[List[Bytes], Dict[Address, Account | None]]:
     """
-    Return eligible transactions of code-less senders, one per try, and
-    the accounts they need at genesis.
+    Return plain transfers every client takes, each from a sender of
+    its own, and the accounts they need at genesis.
+
+    They are of no fork's new transaction type, so that what a client
+    makes of them says nothing about the rules under test.
     """
     accounts: Dict[Address, Account | None] = {
         WARM_UP_SINK: Account(nonce=1, code=Op.STOP)
@@ -174,26 +175,13 @@ def warm_up_transactions(
         sender = EOA(key=WARM_UP_KEY + index + 1, nonce=0)
         accounts[Address(sender)] = Account(balance=10**18)
         tx = Transaction(
+            ty=2,
             chain_id=chain_id,
             sender=sender,
             nonce=0,
-            frames=[
-                Frame(
-                    mode=FrameMode.VERIFY,
-                    flags=(
-                        FrameFlag.APPROVE_EXECUTION | FrameFlag.APPROVE_PAYMENT
-                    ),
-                    gas_limit=60_000,
-                    state_gas_limit=0,
-                ),
-                Frame(
-                    mode=FrameMode.SENDER,
-                    target=WARM_UP_SINK,
-                    gas_limit=50_000,
-                    state_gas_limit=0,
-                ),
-            ],
-            max_fee=10**17,
+            to=WARM_UP_SINK,
+            gas_limit=100_000,
+            max_fee_per_gas=10**11,
             max_priority_fee_per_gas=2 * 10**9,
         )
         transactions.append(Bytes(tx.with_signature_and_sender().rlp()))
@@ -291,6 +279,7 @@ class PoolClient:
         genesis: FixtureHeader,
         lane: str,
         chain_id: int,
+        canary: Bytes,
     ) -> None:
         """Start the client on `genesis`, make that its head, and dial."""
         if lane not in LANES:
@@ -298,6 +287,11 @@ class PoolClient:
         self.lane = lane
         self.chain_id = chain_id
         self.submissions: List[Submission] = []
+        self.canary = canary
+        """
+        A transaction every client takes, not yet sent: seen after a
+        transaction expected absent, it shows the observer could see.
+        """
         self.sender: Optional[GossipPeer] = None
         self.senders: List[GossipPeer] = []
         self.fork = fork

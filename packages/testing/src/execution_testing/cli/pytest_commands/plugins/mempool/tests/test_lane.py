@@ -125,7 +125,7 @@ def test_unknown_lane_is_refused() -> None:
     """A lane that is not one of `LANES` starts no client."""
     assert LANES == ("rpc", "peer")
     with pytest.raises(ValueError, match="lane is 'gossip'"):
-        PoolClient(None, None, None, None, None, "gossip", 1)  # type: ignore
+        PoolClient(None, None, None, None, None, "gossip", 1, b"")  # type: ignore
 
 
 @pytest.mark.parametrize("lane", LANES)

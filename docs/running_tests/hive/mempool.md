@@ -1,8 +1,8 @@
 # Mempool Tests Against Live Clients (Draft)
 
-[Mempool test fixtures](../test_formats/mempool_test.md) with `steps` can be replayed against unmodified clients in Hive. The client is started on the fixture's head and state, the steps are performed over RPC and the Engine API, and every `expect` step is judged by a devp2p peer that observes the client: a transaction is pending when the client announced it to that peer and returns it when asked by hash. The client's own reply to `eth_sendRawTransaction` never makes a transaction pending or absent. It is recorded, and it only names why a transaction expected pending was not seen: refused by the client, or accepted and never shown to the observer.
+[Mempool test fixtures](../test_formats/mempool_test.md) can be replayed against unmodified clients in Hive. The client is started on the fixture's head and state, the steps are performed over RPC and the Engine API, and every `expect` step is judged by a devp2p peer that observes the client: a transaction is pending when the client announced it to that peer and returns it when asked by hash. The client's own reply to `eth_sendRawTransaction` never makes a transaction pending or absent. It is recorded, and it only names why a transaction expected pending was not seen: refused by the client, or accepted and never shown to the observer.
 
-Fixtures without `steps` (a single transaction and `broadcast`) are not replayed.
+A fixture without `steps` is replayed as its single transaction. When that transaction must not be broadcast, the consumer sends a plain transfer of its own after it, the canary, and requires it at the observer: otherwise an observer that saw nothing could not tell a refusal from its own blindness. The canary shows less than a control the fixture brings itself, as fixtures with `steps` do: a client that refuses every transaction of that kind passes too, so read such a row beside the row of the matching `broadcast: true` fixture.
 
 ## Running
 
@@ -36,7 +36,7 @@ Options:
 
 ## Reading the report
 
-`report/table.md` has one row per fixture and one column per client, under a few lines that say how the run was made. `report/results.jsonl` has the detail of every row: what each `expect` step saw, every submission the client refused or never received (`not_taken`), the receipt status of a block's transactions, and `settled_after`, the seconds from a new head until the pool agreed with it. Before each fixture the client is warmed up with a few eligible transactions of the consumer's own; `results.jsonl` has a `warm_up_N` row for each.
+`report/table.md` has one row per fixture and one column per client, under a few lines that say how the run was made. `report/results.jsonl` has the detail of every row: what each `expect` step saw, every submission the client refused or never received (`not_taken`), the receipt status of a block's transactions, and `settled_after`, the seconds from a new head until the pool agreed with it. Before each fixture the client is warmed up with a few plain transfers of the consumer's own, which stay in its pool; `results.jsonl` has a `warm_up_N` row for each.
 
 A row has one of four outcomes, followed by what was seen when it is not the first:
 

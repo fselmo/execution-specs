@@ -53,9 +53,16 @@ class StartedClient:
     started: List["StartedClient"] = []
 
     def __init__(self, *arguments: Any) -> None:
-        (_, _, self.fork, self.alloc, self.genesis, self.lane, self.chain) = (
-            arguments
-        )
+        (
+            _,
+            _,
+            self.fork,
+            self.alloc,
+            self.genesis,
+            self.lane,
+            self.chain,
+            self.canary,
+        ) = arguments
         self.warm = None
         StartedClient.started.append(self)
 
@@ -91,7 +98,8 @@ def test_a_client_starts_on_what_the_fixture_says(group: PoolGroup) -> None:
     assert int(genesis.gas_used) == 0 == int(genesis.blob_gas_used)
     assert group.recheck_wait == 3.0
     # Warmed up with transactions of that chain, and it left a row.
-    assert client.warm == plugin.warm_up_transactions(7)[0]
+    made = plugin.warm_up_transactions(7)[0]
+    assert client.warm == made[:-1] and client.canary == made[-1]
     assert [r["outcome"] for r in group.report.records] == ["TOOK-0"]
 
 

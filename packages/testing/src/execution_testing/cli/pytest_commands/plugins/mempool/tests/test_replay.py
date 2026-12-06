@@ -27,6 +27,7 @@ from ..plugin import PoolReport
 
 A, B, C = (Bytes(b"\x06" + bytes([n]) * 40) for n in (1, 2, 3))
 NEXT = FixtureNextBlock(number=2, timestamp=112)
+CANARY = Bytes(b"\x02" + bytes(40))
 H = {raw: transaction_hash(raw) for raw in (A, B, C)}
 
 
@@ -88,6 +89,7 @@ class ScriptedClient:
         self.advanced: List[Any] = []
         self.built_from_pool = False
         self.closed = False
+        self.canary = CANARY
         self.observer = ScriptedObserver(self)
 
     def ensure_observer(self) -> ScriptedObserver:
@@ -195,11 +197,12 @@ def seen_in(row: Dict[str, Any]) -> str:
 def replay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    steps: List[FixtureStep],
+    steps: Optional[List[FixtureStep]],
     **script: Any,
 ) -> Any:
     """Replay `steps` on a scripted client; return how it ended and its row."""
     wait = script.pop("wait", 0.05)
+    script_single = script.pop("single", None)
     client = ScriptedClient(**script)
     report = PoolReport(tmp_path, ["geth"], "rpc", wait)
     group: Any = SimpleNamespace(
@@ -207,6 +210,8 @@ def replay(
     )
     fixture: Any = SimpleNamespace(
         steps=steps,
+        transaction=script_single[0] if script_single else None,
+        broadcast=script_single[1] if script_single else None,
         info={"mempool": {"rules": ["A_RULE"]}},
         mempool_ruleset="a-ruleset",
     )
@@ -456,3 +461,35 @@ def test_a_block_is_judged_by_all_its_transactions(
     ]
     played = replay(tmp_path, monkeypatch, steps, evict=[A], statuses=statuses)
     assert seen_in(played.row) == outcome
+
+
+@pytest.mark.parametrize(
+    "broadcast,script,seen,end",
+    [
+        (True, dict(), harness.AS_EXPECTED, "pass"),
+        (True, dict(refuse=[A]), harness.NOT_ADMITTED, "fail"),
+        (True, dict(silent=[A]), harness.TWIN_UNSEEN, "fail"),
+        # Not to be broadcast: absent, beside the canary sent after it.
+        (False, dict(refuse=[A]), harness.AS_EXPECTED, "pass"),
+        (False, dict(), harness.ANNOUNCED_FORBIDDEN, "fail"),
+        (False, dict(silent=[A]), harness.SERVED_FORBIDDEN, "fail"),
+        # Without the canary nothing shows the observer could see.
+        (False, dict(refuse=[A, CANARY]), harness.NOT_ADMITTED, "fail"),
+        (False, dict(refuse=[A], lose=[CANARY]), harness.UNREADABLE, "fail"),
+    ],
+)
+def test_replay_of_a_single_transaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    broadcast: bool,
+    script: Dict[str, Any],
+    seen: str,
+    end: str,
+) -> None:
+    """A fixture without steps is its transaction and whether it is seen."""
+    played = replay(
+        tmp_path, monkeypatch, None, single=(A, broadcast), **script
+    )
+    assert (seen_in(played.row), played.end) == (seen, end)
+    sent = played.client.pool + played.client.refuse + played.client.lose
+    assert (CANARY in sent) == (not broadcast)
