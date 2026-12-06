@@ -10,7 +10,7 @@ client that announced neither transaction of a pair showed nothing.
 """
 
 import time
-from typing import Any, Dict, NoReturn, Sequence, Set
+from typing import Any, Dict, NoReturn, Optional, Sequence, Set
 
 import pytest
 
@@ -22,6 +22,7 @@ from execution_testing.fixtures import MempoolFixture
 from .harness import (
     AS_EXPECTED,
     BLOCK_FAILED,
+    BLOCK_UNCONFIRMED,
     INCONCLUSIVE,
     OBSERVER_ERRORS,
     SETTLE,
@@ -39,6 +40,21 @@ def served_by_hash(observer: GossipPeer, hashes: Sequence[Hash]) -> Set[Hash]:
     if reply is None:
         raise ProtocolError("no reply to the request by hash")
     return {transaction_hash(raw) for raw in reply}
+
+
+def rechecking(
+    served: Set[Hash],
+    held_before: Set[Hash],
+    absent: Sequence[Hash],
+    pending: Sequence[Hash],
+) -> bool:
+    """
+    Whether a pool may still be taking in a new head: it serves what it
+    held and should have dropped, or not yet what it held and kept.
+    """
+    return any(h in served and h in held_before for h in absent) or any(
+        h not in served and h in held_before for h in pending
+    )
 
 
 def inconclusive(
@@ -71,11 +87,13 @@ def fixture_steps(
     client = pool_group.start(fixture)
     about = fixture.info.get("mempool")
     record["rules"] = about.get("rules") if isinstance(about, dict) else None
+    record["ruleset"] = fixture.mempool_ruleset
     record["steps"] = []
     try:
         observer = client.ensure_observer()
         sides: Dict[Hash, Side] = {}
         held_before: Set[Hash] = set()
+        head_at: Optional[float] = None
         outcome = AS_EXPECTED
         for index, step in enumerate(fixture.steps):
             if step.submit is not None:
@@ -95,13 +113,17 @@ def fixture_steps(
                     outcome = WRONG_BLOCK
                     record["steps"].append(dict(step=index, outcome=outcome))
                     break
+                head_at = time.monotonic()
                 statuses = client.receipt_statuses(in_block)
                 record["block_statuses"] = statuses
-                if any(
-                    status != 1 for status in statuses if status is not None
-                ):
-                    # What the block was to change, it did not change.
-                    outcome = BLOCK_FAILED
+                if any(status != 1 for status in statuses):
+                    # What the block was to change, it did not change, or
+                    # the client does not say: no verdict rests on it.
+                    outcome = (
+                        BLOCK_UNCONFIRMED
+                        if all(status in (1, None) for status in statuses)
+                        else BLOCK_FAILED
+                    )
                     record["steps"].append(dict(step=index, outcome=outcome))
                     break
                 continue
@@ -124,16 +146,17 @@ def fixture_steps(
                 # A client re-checks its pool a moment after it takes a
                 # head: until then it may still serve what the head
                 # invalidated, or not yet serve what it kept.
-                patience = time.monotonic() + TWIN_TIMEOUT
-                while time.monotonic() < patience and (
-                    any(h in served and h in held_before for h in absent)
-                    or any(
-                        h not in served and h in held_before
-                        for h in expect.pending
-                    )
+                patience = time.monotonic() + pool_group.recheck_wait
+                while time.monotonic() < patience and rechecking(
+                    served, held_before, absent, expect.pending
                 ):
                     time.sleep(0.5)
                     served = served_by_hash(observer, asked)
+                settled: Optional[float] = None
+                if head_at is not None and not rechecking(
+                    served, held_before, absent, expect.pending
+                ):
+                    settled = round(time.monotonic() - head_at, 1)
             except OBSERVER_ERRORS as error:
                 inconclusive(pool_report, record, f"step {index}: {error}")
             for wanted in [*absent, *expect.pending]:
@@ -166,6 +189,9 @@ def fixture_steps(
                         1 for h in expect.pending if sides[h].served
                     ),
                     refused=refused,
+                    # Seconds from the last new head until the pool
+                    # agreed with it; none if it never did, or no head.
+                    settled_after=settled,
                 )
             )
             if outcome != AS_EXPECTED:

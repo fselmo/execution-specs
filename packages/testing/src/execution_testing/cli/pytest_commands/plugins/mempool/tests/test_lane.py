@@ -8,9 +8,8 @@ import pytest
 
 from execution_testing.base_types import Bytes
 from execution_testing.devp2p.gossip import transaction_hash
-from execution_testing.rpc import SendTransactionExceptionError
-from execution_testing.rpc.rpc_types import JSONRPCError
 
+from .. import harness
 from ..harness import LANES, SENT_AS_PEER, PoolClient
 from ..plugin import PoolReport
 
@@ -50,8 +49,8 @@ def lane_client(lane: str, *to_dial: FakeSender) -> Any:
     client.rpc_sent = []
     dials = list(to_dial)
     client._dial = lambda: dials.pop(0)
-    client.eth = SimpleNamespace(
-        send_raw_transaction=lambda raw: client.rpc_sent.append(raw) or "0xab"
+    client._send_once = lambda raw: (
+        client.rpc_sent.append(raw) or {"result": "0xab"}
     )
     client.client = SimpleNamespace(stop=lambda: None)
     return client
@@ -125,13 +124,13 @@ def test_unknown_lane_is_refused() -> None:
     """A lane that is not one of `LANES` starts no client."""
     assert LANES == ("rpc", "peer")
     with pytest.raises(ValueError, match="lane is 'gossip'"):
-        PoolClient(None, None, None, None, None, "gossip")  # type: ignore
+        PoolClient(None, None, None, None, None, "gossip", 1)  # type: ignore
 
 
 @pytest.mark.parametrize("lane", LANES)
 def test_table_names_the_lane(tmp_path: Path, lane: str) -> None:
     """The table says how its transactions were submitted."""
-    report = PoolReport(tmp_path, ["geth"], lane)
+    report = PoolReport(tmp_path, ["geth"], lane, 8.0)
     report.close()
     first = (tmp_path / "table.md").read_text().splitlines()[0]
     assert first.endswith(f"Submitted by: {lane}.")
@@ -148,22 +147,82 @@ def test_the_sender_is_never_the_observer() -> None:
 
 
 def rpc_raising(error: Exception) -> Any:
-    """Return an RPC-lane client whose send raises as `EthRPC` does."""
+    """Return an RPC-lane client whose one send raises `error`."""
     client = lane_client("rpc")
 
     def send(_raw: bytes) -> None:
-        raise SendTransactionExceptionError(str(error)) from error
+        raise error
 
-    client.eth = SimpleNamespace(send_raw_transaction=send)
+    client._send_once = send
     return client
 
 
 def test_a_client_refusal_is_its_answer() -> None:
     """An error the client sent back is recorded as its answer."""
-    refused = JSONRPCError(code=-32000, message="nonce too low")
-    submission = rpc_raising(refused).submit(RAW)
+    client = lane_client("rpc")
+    refusal = {"error": {"code": -32000, "message": "nonce too low"}}
+    client._send_once = lambda _raw: refusal
+    submission = client.submit(RAW)
     assert submission.error and "nonce too low" in submission.error
-    assert submission.failed is None
+    assert submission.failed is None and submission.reply is None
+
+
+class FakeResponse:
+    """What `requests.post` returned."""
+
+    def __init__(self, body: Any) -> None:
+        self.body = body
+
+    def raise_for_status(self) -> None:
+        """Every reply came with status 200."""
+
+    def json(self) -> Any:
+        """Return the body."""
+        return self.body
+
+
+def posting(monkeypatch: pytest.MonkeyPatch, *replies: Any) -> Any:
+    """Return a client whose HTTP posts are answered by `replies`."""
+    client: Any = PoolClient.__new__(PoolClient)
+    client.lane = "rpc"
+    client.client = SimpleNamespace(ip="10.0.0.9")
+    client.posts = []
+    answers = list(replies)
+
+    def post(url: str, json: Any, timeout: float) -> FakeResponse:
+        client.posts.append((url, json, timeout))
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return FakeResponse(answer)
+
+    monkeypatch.setattr(harness.requests, "post", post)
+    return client
+
+
+def test_a_transaction_is_posted_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A lost reply is a failed send: a second copy would be refused."""
+    lost = harness.requests.ConnectionError("reset")
+    client = posting(monkeypatch, lost, {"result": "0xab"})
+    submission = client.submit(RAW)
+    assert submission.failed and "reset" in submission.failed
+    assert submission.reply is None and submission.error is None
+    ((url, body, _),) = client.posts
+    assert url == "http://10.0.0.9:8545"
+    assert body["method"] == "eth_sendRawTransaction"
+    assert body["params"] == ["0x" + bytes(RAW).hex()]
+
+
+@pytest.mark.parametrize(
+    "body", [[], {}, {"result": "0xab", "error": {}}, {"id": 1}]
+)
+def test_a_reply_that_is_no_answer_is_a_failed_send(
+    monkeypatch: pytest.MonkeyPatch, body: Any
+) -> None:
+    """Neither a hash nor a refusal is read into a malformed reply."""
+    submission = posting(monkeypatch, body).submit(RAW)
+    assert submission.failed and "not a JSON-RPC reply" in submission.failed
+    assert submission.reply is None and submission.error is None
 
 
 def test_a_send_that_never_arrived_is_no_answer() -> None:

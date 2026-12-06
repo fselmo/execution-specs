@@ -178,10 +178,14 @@ def replay(
 ) -> Any:
     """Replay `steps` on a scripted client; return how it ended and its row."""
     client = ScriptedClient(**script)
-    report = PoolReport(tmp_path, ["geth"], "rpc")
-    group: Any = SimpleNamespace(start=lambda _fixture: client, report=report)
+    report = PoolReport(tmp_path, ["geth"], "rpc", 0.05)
+    group: Any = SimpleNamespace(
+        start=lambda _fixture: client, report=report, recheck_wait=0.05
+    )
     fixture: Any = SimpleNamespace(
-        steps=steps, info={"mempool": {"rules": ["A_RULE"]}}
+        steps=steps,
+        info={"mempool": {"rules": ["A_RULE"]}},
+        mempool_ruleset="a-ruleset",
     )
     monkeypatch.setattr(test_pool.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(test_pool, "TWIN_TIMEOUT", 0.05)
@@ -304,7 +308,13 @@ MINED = [
         (dict(evict=[A, B]), harness.AS_EXPECTED, "pass"),
         # What the block took is gone; what it invalidated must go too.
         (dict(evict=[A]), harness.SERVED_FORBIDDEN, "fail"),
-        (dict(evict=[A, B], block_status=None), harness.AS_EXPECTED, "pass"),
+        # A client that does not say whether the block's transaction
+        # succeeded gives no verdict on what the block was to change.
+        (
+            dict(evict=[A, B], block_status=None),
+            harness.BLOCK_UNCONFIRMED,
+            "skip",
+        ),
     ],
 )
 def test_replay_judges_beside_a_mined_transaction(
@@ -317,3 +327,31 @@ def test_replay_judges_beside_a_mined_transaction(
     """A transaction the block took does not hide one still held."""
     played = replay(tmp_path, monkeypatch, MINED, **script)
     assert (played.row["outcome"], played.end) == (outcome, end)
+
+
+def test_replay_records_when_the_pool_agreed_with_the_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row says how long after a head the pool settled, if it did."""
+    clock = iter(range(0, 10_000, 3))
+    monkeypatch.setattr(test_pool.time, "monotonic", lambda: next(clock))
+    played = replay(tmp_path / "settles", monkeypatch, HEAD_MOVES, evict=[A])
+    before, after = played.row["steps"]
+    assert before["settled_after"] is None
+    assert after["settled_after"] > 0
+    assert played.row["ruleset"] == "a-ruleset"
+    clock = iter(range(0, 10_000, 3))
+    played = replay(tmp_path / "never", monkeypatch, HEAD_MOVES)
+    assert played.row["outcome"] == harness.SERVED_FORBIDDEN
+    assert played.row["steps"][-1]["settled_after"] is None
+
+
+def test_the_table_names_the_rule_sets(tmp_path: Path) -> None:
+    """A reader sees which rule sets the outcomes assume."""
+    report = PoolReport(tmp_path, ["geth"], "rpc", 8.0)
+    report.add(client="geth", test="one", outcome="KEPT", ruleset="b-rules")
+    report.add(client="geth", test="two", outcome="KEPT", ruleset="a-rules")
+    report.close()
+    lines = (tmp_path / "table.md").read_text().splitlines()
+    assert lines[1] == "Rule sets of the fixtures: a-rules, b-rules."
+    assert "policy" in lines[2]
