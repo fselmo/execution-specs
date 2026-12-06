@@ -1,5 +1,6 @@
 """Test how a client is started on a fixture's head."""
 
+import json
 from pathlib import Path
 from typing import Any, List
 
@@ -123,3 +124,28 @@ def test_a_head_that_is_no_genesis_is_refused(group: PoolGroup) -> None:
     with pytest.raises(ValueError, match="head has number"):
         group.start(fixture(number=1))
     assert StartedClient.started == []
+
+
+def test_fixtures_of_both_shapes_are_collected(tmp_path: Path) -> None:
+    """One with steps and one with a single transaction, by short id."""
+    stepped = fixture()
+    single = stepped.copy(steps=None, transaction=RAW, broadcast=True)
+    (tmp_path / "some.json").write_text(
+        json.dumps(
+            {
+                f"t.py::test_{name}[x]": fx.model_dump(
+                    mode="json", by_alias=True, exclude_none=True
+                )
+                for name, fx in (("stepped", stepped), ("single", single))
+            }
+        )
+    )
+    found = plugin.mempool_fixtures(tmp_path)
+    assert sorted(found) == ["single[x]", "stepped[x]"]
+    assert found["single[x]"].steps is None and found["stepped[x]"].steps
+
+
+def test_warm_up_keeps_enough_back(group: PoolGroup) -> None:
+    """After the canary there is more than one transaction to warm up with."""
+    client: Any = group.start(fixture())
+    assert len(client.warm) >= 4 and client.canary not in client.warm

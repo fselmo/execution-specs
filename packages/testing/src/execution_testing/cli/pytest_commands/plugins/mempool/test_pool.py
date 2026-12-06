@@ -140,7 +140,9 @@ def fixture_steps(
             if step.advance_head is not None:
                 wanted_in_block = list(step.advance_head.transactions)
                 in_block = client.advance_head(
-                    int(step.advance_head.timestamp), wanted_in_block
+                    int(step.advance_head.timestamp),
+                    wanted_in_block,
+                    step.advance_head.fee_recipient,
                 )
                 record["built_from_pool"] = client.built_from_pool
                 if in_block != [transaction_hash(r) for r in wanted_in_block]:

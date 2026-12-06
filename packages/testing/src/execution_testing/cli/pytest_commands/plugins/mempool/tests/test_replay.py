@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import pytest
 
-from execution_testing.base_types import Bytes, Hash
+from execution_testing.base_types import Address, Bytes, Hash
 from execution_testing.devp2p.gossip import (
     ObserverDeadError,
     SessionEnd,
@@ -27,6 +27,7 @@ from ..plugin import PoolReport
 
 A, B, C = (Bytes(b"\x06" + bytes([n]) * 40) for n in (1, 2, 3))
 NEXT = FixtureNextBlock(number=2, timestamp=112, base_fee_per_gas=7)
+FEES = Address(0xFEE)
 CANARY = Bytes(b"\x02" + bytes(40))
 H = {raw: transaction_hash(raw) for raw in (A, B, C)}
 
@@ -90,6 +91,8 @@ class ScriptedClient:
         self.built_from_pool = False
         self.closed = False
         self.canary = CANARY
+        self.fee_recipients: List[Address] = []
+        self.submitted: List[Bytes] = []
         self.head: Dict[str, Optional[int]] = script.get("head", {})
         self.observer = ScriptedObserver(self)
 
@@ -100,6 +103,7 @@ class ScriptedClient:
     def submit(self, raw: Bytes) -> Submission:
         """Take, refuse or lose `raw` as scripted."""
         submission = Submission(transaction_hash(raw), lane="rpc")
+        self.submitted.append(raw)
         if raw in self.lose:
             submission.failed = "connection reset"
         elif raw in self.refuse:
@@ -112,10 +116,14 @@ class ScriptedClient:
         return submission
 
     def advance_head(
-        self, timestamp: int, transactions: Sequence[Bytes]
+        self,
+        timestamp: int,
+        transactions: Sequence[Bytes],
+        fee_recipient: Address,
     ) -> List[Hash]:
         """Evict what the script says the new head invalidates."""
         self.advanced.append((timestamp, list(transactions)))
+        self.fee_recipients.append(fee_recipient)
         self.pool_before_head = list(self.pool)
         self.pool = [raw for raw in self.pool if raw not in self.evict]
         self.lag = self.lag_after_head
@@ -182,7 +190,9 @@ HEAD_MOVES = [
     FixtureStep(submit=[A, B]),
     expect(pending=[A, B]),
     FixtureStep(
-        advance_head=FixtureAdvanceHead(timestamp=100, next_block=NEXT)
+        advance_head=FixtureAdvanceHead(
+            timestamp=100, fee_recipient=FEES, next_block=NEXT
+        )
     ),
     expect(pending=[B], not_pending=[A]),
 ]
@@ -311,7 +321,10 @@ def test_replay_hands_the_block_to_the_client(
         expect(pending=[A, B]),
         FixtureStep(
             advance_head=FixtureAdvanceHead(
-                timestamp=100, next_block=NEXT, transactions=[C]
+                timestamp=100,
+                fee_recipient=FEES,
+                next_block=NEXT,
+                transactions=[C],
             )
         ),
         expect(pending=[B], not_pending=[A]),
@@ -319,6 +332,7 @@ def test_replay_hands_the_block_to_the_client(
     played = replay(tmp_path, monkeypatch, steps, evict=[A])
     assert played.end == "pass"
     assert played.client.advanced == [(100, [C])]
+    assert played.client.fee_recipients == [FEES]
     assert played.row["block_statuses"] == [1]
     # A block whose transaction failed changed nothing: no verdict.
     failed = tmp_path / "failed"
@@ -341,7 +355,10 @@ MINED = [
     expect(pending=[A, B, C]),
     FixtureStep(
         advance_head=FixtureAdvanceHead(
-            timestamp=100, next_block=NEXT, transactions=[A]
+            timestamp=100,
+            fee_recipient=FEES,
+            next_block=NEXT,
+            transactions=[A],
         )
     ),
     expect(pending=[C], not_pending=[A, B]),
@@ -469,7 +486,10 @@ def test_a_block_is_judged_by_all_its_transactions(
         expect(pending=[A, B]),
         FixtureStep(
             advance_head=FixtureAdvanceHead(
-                timestamp=100, next_block=NEXT, transactions=[C, C]
+                timestamp=100,
+                fee_recipient=FEES,
+                next_block=NEXT,
+                transactions=[C, C],
             )
         ),
         expect(pending=[B], not_pending=[A]),
@@ -506,8 +526,9 @@ def test_replay_of_a_single_transaction(
         tmp_path, monkeypatch, None, single=(A, broadcast), **script
     )
     assert (seen_in(played.row), played.end) == (seen, end)
-    sent = played.client.pool + played.client.refuse + played.client.lose
-    assert (CANARY in sent) == (not broadcast)
+    # The canary goes after the transaction it vouches for, and only
+    # when an absence needs vouching for.
+    assert played.client.submitted == ([A] if broadcast else [A, CANARY])
 
 
 @pytest.mark.parametrize(
@@ -537,10 +558,14 @@ def test_each_head_is_compared_with_the_block_before_its_own(
         FixtureStep(submit=[A, B]),
         expect(pending=[A, B]),
         FixtureStep(
-            advance_head=FixtureAdvanceHead(timestamp=100, next_block=NEXT)
+            advance_head=FixtureAdvanceHead(
+                timestamp=100, fee_recipient=FEES, next_block=NEXT
+            )
         ),
         FixtureStep(
-            advance_head=FixtureAdvanceHead(timestamp=200, next_block=NEXT)
+            advance_head=FixtureAdvanceHead(
+                timestamp=200, fee_recipient=FEES, next_block=NEXT
+            )
         ),
         expect(pending=[B], not_pending=[A]),
     ]
@@ -548,8 +573,34 @@ def test_each_head_is_compared_with_the_block_before_its_own(
     assert seen_in(played.row) == harness.AS_EXPECTED
     late = NEXT.copy(base_fee_per_gas=9)
     steps[2] = FixtureStep(
-        advance_head=FixtureAdvanceHead(timestamp=100, next_block=late)
+        advance_head=FixtureAdvanceHead(
+            timestamp=100, fee_recipient=FEES, next_block=late
+        )
     )
     played = replay(tmp_path / "late", monkeypatch, steps, evict=[A])
     assert seen_in(played.row) == harness.HEAD_DIFFERS
     assert played.row["steps"][-1]["step"] == 3
+
+
+def test_every_sight_has_the_outcome_the_docs_give_it() -> None:
+    """Written out here, not read back from the table under test."""
+    assert harness.OUTCOME_OF == {
+        harness.AS_EXPECTED: "AS-EXPECTED",
+        harness.ANNOUNCED_FORBIDDEN: "HELD-FORBIDDEN",
+        harness.SERVED_FORBIDDEN: "HELD-FORBIDDEN",
+        harness.OVER_LIMIT: "HELD-FORBIDDEN",
+        harness.NOT_ADMITTED: "MISSING-PENDING",
+        harness.TWIN_UNSEEN: "MISSING-PENDING",
+        harness.BOTH_SILENT: "MISSING-PENDING",
+        harness.POOL_EMPTIED: "MISSING-PENDING",
+        harness.UNREADABLE: "INCONCLUSIVE",
+        harness.BLOCK_FAILED: "INCONCLUSIVE",
+        harness.BLOCK_UNCONFIRMED: "INCONCLUSIVE",
+        harness.HEAD_DIFFERS: "INCONCLUSIVE",
+        harness.WRONG_BLOCK: "UNSUPPORTED",
+    }
+    assert set(harness.FAILING) == {
+        "HELD-FORBIDDEN",
+        "MISSING-PENDING",
+        "INCONCLUSIVE",
+    }
