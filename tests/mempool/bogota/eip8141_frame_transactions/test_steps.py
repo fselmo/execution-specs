@@ -25,6 +25,7 @@ from execution_testing import (
 from execution_testing.forks.forks.eips.bogota.eip_8141 import (
     EXPIRY_VERIFIER_ADDRESS,
 )
+from execution_testing.specs.mempool import HEAD_BLOCK_TIME
 
 from ..builders import (
     HARMLESS,
@@ -41,7 +42,6 @@ REFERENCE_SPEC_VERSION = ref_spec_8141.version
 
 pytestmark = pytest.mark.valid_from("Bogota")
 
-HEAD_BLOCK_TIME = 12
 DEADLINE_AFTER_HEAD = 7_200
 """
 Seconds from the head to a deadline under test: more than a live run
