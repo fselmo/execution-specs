@@ -1,12 +1,10 @@
 """
-EIP-8141 public mempool rules, checked against a live client.
+Mempool fixtures with steps, replayed against a live client.
 
-A test passes when the client was seen to do what the EIP's rules
-imply, and fails when it announced or served what they forbid, or when
-the observer could not tell. Everything else is skipped with the
-outcome as the reason: the EIP does not oblige a node to admit an
-eligible transaction, so a stricter client breaks no rule, and a
-client that announced neither transaction of a pair showed nothing.
+A test passes when the client was seen to hold what every `expect`
+step of its fixture says. It fails when the client holds what a step
+expects absent, lacks what a step expects pending, or the run could
+not tell. It is skipped only when the client cannot perform a step.
 """
 
 import time
@@ -25,8 +23,11 @@ from .harness import (
     BLOCK_UNCONFIRMED,
     INCONCLUSIVE,
     OBSERVER_ERRORS,
+    OUTCOME_OF,
     SETTLE,
     TWIN_TIMEOUT,
+    UNREADABLE,
+    UNSUPPORTED,
     WRONG_BLOCK,
     Side,
     expect_outcome,
@@ -61,7 +62,9 @@ def inconclusive(
     pool_report: PoolReport, record: Dict[str, Any], why: str
 ) -> NoReturn:
     """Record that the observer could not tell, and fail the test."""
-    pool_report.add(outcome=INCONCLUSIVE, unreadable=why[:400], **record)
+    pool_report.add(
+        outcome=INCONCLUSIVE, seen=UNREADABLE, unreadable=why[:400], **record
+    )
     pytest.fail(f"{INCONCLUSIVE}: {why}")
 
 
@@ -94,7 +97,7 @@ def fixture_steps(
         sides: Dict[Hash, Side] = {}
         held_before: Set[Hash] = set()
         head_at: Optional[float] = None
-        outcome = AS_EXPECTED
+        seen = AS_EXPECTED
         for index, step in enumerate(fixture.steps):
             if step.submit is not None:
                 for raw in step.submit:
@@ -110,8 +113,8 @@ def fixture_steps(
                 if in_block != [transaction_hash(r) for r in wanted_in_block]:
                     # The client built the block from its pool: the state
                     # the next steps rest on is not the fixture's.
-                    outcome = WRONG_BLOCK
-                    record["steps"].append(dict(step=index, outcome=outcome))
+                    seen = WRONG_BLOCK
+                    record["steps"].append(dict(step=index, seen=seen))
                     break
                 head_at = time.monotonic()
                 statuses = client.receipt_statuses(in_block)
@@ -119,12 +122,12 @@ def fixture_steps(
                 if any(status != 1 for status in statuses):
                     # What the block was to change, it did not change, or
                     # the client does not say: no verdict rests on it.
-                    outcome = (
+                    seen = (
                         BLOCK_UNCONFIRMED
                         if all(status in (1, None) for status in statuses)
                         else BLOCK_FAILED
                     )
-                    record["steps"].append(dict(step=index, outcome=outcome))
+                    record["steps"].append(dict(step=index, seen=seen))
                     break
                 continue
             expect = step.expect
@@ -163,7 +166,7 @@ def fixture_steps(
             for wanted in [*absent, *expect.pending]:
                 sides[wanted].served = wanted in served
                 sides[wanted].announced = observer.sighting(wanted) is not None
-            outcome = expect_outcome(
+            seen = expect_outcome(
                 [sides[h] for h in expect.pending],
                 [sides[h] for h in expect.not_pending],
                 [
@@ -178,7 +181,7 @@ def fixture_steps(
             record["steps"].append(
                 dict(
                     step=index,
-                    outcome=outcome,
+                    seen=seen,
                     held=sum(1 for h in absent if sides[h].served),
                     of=len(absent),
                     pending_seen=sum(
@@ -189,7 +192,7 @@ def fixture_steps(
                     settled_after=settled,
                 )
             )
-            if outcome != AS_EXPECTED:
+            if seen != AS_EXPECTED:
                 break
             # Whatever was served is held, named pending or under a limit:
             # its announcement is old news at the next step.
@@ -197,11 +200,15 @@ def fixture_steps(
         # Every submission the client refused or never got, named in
         # an `expect` or not.
         record["not_taken"] = client.not_taken()
+        outcome = OUTCOME_OF[seen]
+        if outcome != AS_EXPECTED:
+            record["seen"] = seen
         pool_report.add(outcome=outcome, **record)
         print(outcome, record)
         if outcome in FAILING_ROWS:
             pytest.fail(f"{outcome}: {record}")
-        if outcome != AS_EXPECTED:
+        if outcome == UNSUPPORTED:
             pytest.skip(f"{outcome}: {record}")
+        assert outcome == AS_EXPECTED, outcome
     finally:
         client.close()
