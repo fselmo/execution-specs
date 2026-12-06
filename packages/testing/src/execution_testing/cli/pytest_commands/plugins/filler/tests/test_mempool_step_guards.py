@@ -27,6 +27,7 @@ MODULE_TEMPLATE = textwrap.dedent(
         Submit,
         Transaction,
         TransactionException,
+        Withdrawal,
     )
 
     HEAD = 988
@@ -51,6 +52,16 @@ MODULE_TEMPLATE = textwrap.dedent(
         rich = Transaction(
             sender=pre.fund_eoa(),
             to=to,
+            max_fee_per_gas=20,
+            max_priority_fee_per_gas=0,
+        )
+        burner = Transaction(
+            sender=pre.fund_eoa(),
+            # Loops until little gas is left, then stops.
+            to=pre.deploy_contract(
+                Op.JUMPDEST + Op.JUMPI(0, Op.GT(Op.GAS, 50_000)) + Op.STOP
+            ),
+            gas_limit=16_000_000,
             max_fee_per_gas=20,
             max_priority_fee_per_gas=0,
         )
@@ -254,19 +265,53 @@ def test_a_head_records_the_block_after_it(pytester: pytest.Pytester) -> None:
         "AdvanceHead(timestamp=HEAD + 90), Expect(pending=[rich])"
     )
     fill(pytester, two_heads, FEE_OF_16).assert_outcomes(passed=1, failed=0)
+    after = next_blocks(pytester)
+    assert [
+        (int(b["number"], 16), int(b["timestamp"], 16)) for b in after
+    ] == [(2, 988 + 52), (3, 988 + 102)]
+    # Each empty block lowers the base fee by an eighth.
+    assert [int(b["baseFeePerGas"], 16) for b in after] == [14, 13]
+
+
+def next_blocks(pytester: pytest.Pytester) -> list[dict[str, str]]:
+    """Return the `nextBlock` of every head of the one fixture filled."""
     (path,) = [
         path
         for path in (pytester.path / "fixtures").rglob("*.json")
         if ".meta" not in path.parts
     ]
     (fixture,) = json.loads(path.read_text()).values()
-    after = [
+    return [
         step["advanceHead"]["nextBlock"]
         for step in fixture["steps"]
         if "advanceHead" in step
     ]
-    assert [
-        (int(b["number"], 16), int(b["timestamp"], 16)) for b in after
-    ] == [(2, 988 + 52), (3, 988 + 102)]
-    # Each empty block lowers the base fee by an eighth.
-    assert [int(b["baseFeePerGas"], 16) for b in after] == [14, 13]
+
+
+def test_the_gas_a_head_used_sets_the_next_base_fee(
+    pytester: pytest.Pytester,
+) -> None:
+    """A head that used gas lowers the base fee less than an empty one."""
+    used = (
+        "Submit(txs=[rich]), Expect(pending=[rich]), "
+        "AdvanceHead(timestamp=HEAD + 12, txs=[burner]), "
+        "Expect(pending=[rich])"
+    )
+    fill(pytester, used, FEE_OF_16).assert_outcomes(passed=1, failed=0)
+    (after,) = next_blocks(pytester)
+    # Empty, the head would leave 14.
+    assert int(after["baseFeePerGas"], 16) == 15
+
+
+def test_a_head_with_withdrawals_is_refused(pytester: pytest.Pytester) -> None:
+    """The fixture could not tell a consumer of them."""
+    result = fill(
+        pytester,
+        POOLED + "AdvanceHead(timestamp=HEAD + 12), " + KEPT,
+        ", withdrawals=[Withdrawal(index=0, validator_index=0, "
+        "address=0x10, amount=1)]",
+    )
+    result.assert_outcomes(passed=0, failed=1)
+    assert "carries no withdrawals" in "\n".join(
+        result.outlines + result.errlines
+    )

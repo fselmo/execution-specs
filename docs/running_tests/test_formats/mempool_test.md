@@ -140,6 +140,10 @@ Timestamp of the new head block.
 
 Transactions of the new head block, in order. Empty for an empty block.
 
+#### - `feeRecipient`: [`Address`](./common_types.md#address)
+
+Fee recipient of the new head block. The block has no withdrawals.
+
 #### - `nextBlock`: [`FixtureNextBlock`](#fixturenextblock)
 
 Values of the block after the new head, as the new head's gas and blob gas make them. The pool validates against it until the next `advanceHead`.
