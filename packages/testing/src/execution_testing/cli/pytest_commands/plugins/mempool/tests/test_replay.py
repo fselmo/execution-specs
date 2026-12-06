@@ -354,4 +354,4 @@ def test_the_table_names_the_rule_sets(tmp_path: Path) -> None:
     report.close()
     lines = (tmp_path / "table.md").read_text().splitlines()
     assert lines[1] == "Rule sets of the fixtures: a-rules, b-rules."
-    assert "policy" in lines[2]
+    assert "policy" in lines[2] and "gas their head used" in lines[2]

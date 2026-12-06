@@ -83,10 +83,9 @@ def test_a_client_starts_on_what_the_fixture_says(group: PoolGroup) -> None:
     genesis = client.genesis
     assert int(genesis.timestamp) == 5_000
     assert int(genesis.gas_limit) == 60_000_000
-    # The head's gas used sets the next block's base fee.
-    assert int(genesis.gas_used) == 30_000_000
     assert int(genesis.base_fee_per_gas) == 9
-    assert genesis.block_hash != genesis.copy(gas_used=0).block_hash
+    # Not the gas the head used: a client may refuse such a genesis.
+    assert int(genesis.gas_used) == 0
     assert group.recheck_wait == 3.0
     # Warmed up with transactions of that chain, and it left a row.
     assert client.warm == plugin.warm_up_transactions(7)[0]
