@@ -200,8 +200,9 @@ def rows(pytester: pytest.Pytester) -> List[Dict[str, Any]]:
 
 
 def table(pytester: pytest.Pytester) -> List[str]:
-    """Return the lines of the table the run wrote."""
-    return (pytester.path / "report" / "table.md").read_text().splitlines()
+    """Return the table the run wrote, from its header row on."""
+    lines = (pytester.path / "report" / "table.md").read_text().splitlines()
+    return lines[lines.index("") + 1 :]
 
 
 def test_every_test_with_a_client_leaves_a_row(
@@ -229,11 +230,11 @@ def test_every_test_with_a_client_leaves_a_row(
         dict(client="reth", test="other_row_then_crash", outcome="KEPT")
     ]
     lines = table(pytester)
-    assert lines[4] == "| test | geth | besu | reth |"
+    assert lines[0] == "| test | geth | besu | reth |"
     assert "| crashes | ERROR | ERROR | not run |" in lines
     assert "| unwilling | SKIPPED | ERROR | not run |" in lines
     assert "| leaky_with_row | KEPT, ERROR | ERROR | not run |" in lines
-    assert len(lines) == 6 + len({name for name, *_ in GETH_ROWS})
+    assert len(lines) == 2 + len({name for name, *_ in GETH_ROWS})
 
 
 FAILING_OUTCOMES = [
@@ -447,8 +448,7 @@ def test_a_run_starts_without_an_earlier_table(
     assert result.ret == ret
     kept = [] if args else ["| writes | KEPT | KEPT |"]
     assert (
-        table(pytester)[4:]
-        == ["| test | geth | besu |", "|---|---|---|"] + kept
+        table(pytester) == ["| test | geth | besu |", "|---|---|---|"] + kept
     )
     assert len(rows(pytester)) == len(kept) * 2
 
@@ -592,4 +592,4 @@ def test_writes(pool_report, row):
     result = run(pytester, module, subprocess=True)
     capsys.readouterr()
     assert result.ret == pytest.ExitCode.INTERRUPTED
-    assert table(pytester)[6:] == ["| writes | KEPT | KEPT |"]
+    assert table(pytester)[2:] == ["| writes | KEPT | KEPT |"]

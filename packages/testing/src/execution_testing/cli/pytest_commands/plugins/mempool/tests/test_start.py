@@ -30,6 +30,8 @@ def fixture(chain_id: int = 1, **head: Any) -> MempoolFixture:
         gas_limit=60_000_000,
         gas_used=30_000_000,
         base_fee_per_gas=9,
+        excess_blob_gas=3,
+        blob_gas_used=131_072,
     )
     return MempoolFixture(
         network=Bogota,
@@ -84,12 +86,28 @@ def test_a_client_starts_on_what_the_fixture_says(group: PoolGroup) -> None:
     assert int(genesis.timestamp) == 5_000
     assert int(genesis.gas_limit) == 60_000_000
     assert int(genesis.base_fee_per_gas) == 9
+    assert int(genesis.excess_blob_gas) == 3
     # Not the gas the head used: a client may refuse such a genesis.
-    assert int(genesis.gas_used) == 0
+    assert int(genesis.gas_used) == 0 == int(genesis.blob_gas_used)
     assert group.recheck_wait == 3.0
     # Warmed up with transactions of that chain, and it left a row.
     assert client.warm == plugin.warm_up_transactions(7)[0]
     assert [r["outcome"] for r in group.report.records] == ["TOOK-0"]
+
+
+def test_a_head_field_no_genesis_has_is_refused(
+    group: PoolGroup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A field of the head that a header lacks is not dropped unseen."""
+    monkeypatch.setattr(plugin, "HEAD_FIELDS_NOT_APPLIED", ("timestamp",))
+    monkeypatch.setitem(
+        FixtureHead.model_fields,
+        "moon_phase",
+        FixtureHead.model_fields["number"],
+    )
+    monkeypatch.setattr(FixtureHead, "moon_phase", 3, raising=False)
+    with pytest.raises(ValueError, match="no \\['moon_phase'\\]"):
+        group.start(fixture())
 
 
 def test_a_head_that_is_no_genesis_is_refused(group: PoolGroup) -> None:
