@@ -175,6 +175,9 @@ def test_mempool_fixtures_are_found_by_a_short_id(tmp_path: Path) -> None:
     )
     with pytest.raises(pytest.UsageError, match="no mempool fixture"):
         plugin.mempool_fixtures(tmp_path)
+    (tmp_path / "broken.json").write_bytes(b"\x00\xa3{")
+    with pytest.raises(pytest.UsageError, match="broken.json is not JSON"):
+        plugin.mempool_fixtures(tmp_path)
     assert plugin.fixture_id("tests/a.py::test_one[fork_Bogota]") == (
         "one[fork_Bogota]"
     )
