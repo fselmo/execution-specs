@@ -39,6 +39,7 @@ from .debugging import print_traces
 from .helpers import verify_transactions
 
 HEAD_BLOCK_TIME = 12
+"""Seconds from a head to the block after it."""
 """Seconds between the head block and the next block."""
 
 

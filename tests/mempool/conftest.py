@@ -4,9 +4,7 @@ import os
 
 import pytest
 from execution_testing import Environment
-
-HEAD_BLOCK_TIME = 12
-"""Seconds between the head and the next block."""
+from execution_testing.specs.mempool import HEAD_BLOCK_TIME
 
 DEFAULT_HEAD_TIMESTAMP = 988
 """The head's timestamp unless `MEMPOOL_HEAD_TIMESTAMP` gives another."""
