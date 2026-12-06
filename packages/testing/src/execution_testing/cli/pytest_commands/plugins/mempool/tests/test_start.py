@@ -1,0 +1,100 @@
+"""Test how a client is started on a fixture's head."""
+
+from pathlib import Path
+from typing import Any, List
+
+import pytest
+
+from execution_testing.fixtures.mempool import (
+    FixtureExpect,
+    FixtureHead,
+    FixtureNextBlock,
+    FixtureStep,
+    MempoolFixture,
+)
+from execution_testing.fixtures.state import FixtureConfig
+from execution_testing.forks import Bogota
+from execution_testing.test_types import Alloc
+
+from .. import plugin
+from ..plugin import PoolGroup, PoolReport
+
+RAW = b"\x06" + bytes(40)
+
+
+def fixture(chain_id: int = 1, **head: Any) -> MempoolFixture:
+    """Return a fixture with steps whose head is genesis unless told."""
+    fields = dict(
+        number=0,
+        timestamp=988,
+        gas_limit=60_000_000,
+        gas_used=30_000_000,
+        base_fee_per_gas=9,
+    )
+    return MempoolFixture(
+        network=Bogota,
+        config=FixtureConfig(chain_id=chain_id),
+        head=FixtureHead(**(fields | head)),
+        next_block=FixtureNextBlock(number=1, timestamp=1000),
+        pre=Alloc(),
+        steps=[
+            FixtureStep(submit=[RAW]),
+            FixtureStep(expect=FixtureExpect(pending=[bytes(32)])),
+        ],
+        mempool_ruleset="a-ruleset",
+    )
+
+
+class StartedClient:
+    """Stands in for a client: records what it was started with."""
+
+    started: List["StartedClient"] = []
+
+    def __init__(self, *arguments: Any) -> None:
+        (_, _, self.fork, self.alloc, self.genesis, self.lane, self.chain) = (
+            arguments
+        )
+        self.warm = None
+        StartedClient.started.append(self)
+
+    def warm_up(self, transactions: Any) -> int:
+        """Take the first warm-up transaction."""
+        self.warm = transactions
+        return 0
+
+
+@pytest.fixture
+def group(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PoolGroup:
+    """Return a group whose clients are `StartedClient`s."""
+    StartedClient.started = []
+    monkeypatch.setattr(plugin, "PoolClient", StartedClient)
+    no_hive: Any = None
+    client_type: Any = type("Geth", (), {"name": "geth"})()
+    return PoolGroup(
+        no_hive, client_type, PoolReport(tmp_path, ["geth"], "rpc", 3.0)
+    )
+
+
+def test_a_client_starts_on_what_the_fixture_says(group: PoolGroup) -> None:
+    """Fork, chain, head and state all come from the fixture."""
+    client: Any = group.start(fixture(chain_id=7, timestamp=5_000))
+    assert StartedClient.started == [client]
+    assert (client.fork, client.chain, client.lane) == (Bogota, 7, "rpc")
+    genesis = client.genesis
+    assert int(genesis.timestamp) == 5_000
+    assert int(genesis.gas_limit) == 60_000_000
+    # The head's gas used sets the next block's base fee.
+    assert int(genesis.gas_used) == 30_000_000
+    assert int(genesis.base_fee_per_gas) == 9
+    assert genesis.block_hash != genesis.copy(gas_used=0).block_hash
+    assert group.recheck_wait == 3.0
+    # Warmed up with transactions of that chain, and it left a row.
+    assert client.warm == plugin.warm_up_transactions(7)[0]
+    assert [r["outcome"] for r in group.report.records] == ["TOOK-0"]
+
+
+def test_a_head_that_is_no_genesis_is_refused(group: PoolGroup) -> None:
+    """A client cannot be started in the middle of a chain."""
+    with pytest.raises(ValueError, match="head has number"):
+        group.start(fixture(number=1))
+    assert StartedClient.started == []

@@ -19,6 +19,7 @@ from typing import (
     Tuple,
 )
 
+import requests
 from hive.client import Client, ClientType
 from hive.testing import HiveTest
 
@@ -58,10 +59,10 @@ from ..execute.rpc.hive import (
     build_hive_environment,
 )
 
-CHAIN_ID = 1
 RPC_START_TIMEOUT = 90.0
 DIAL_TIMEOUT = 30.0
 TWIN_TIMEOUT = 8.0
+SEND_TIMEOUT = 30.0
 """Seconds to wait for the eligible twin to reach the observer."""
 SETTLE = 2.0
 """
@@ -126,9 +127,9 @@ WARM_UP_SINK = Address(0x9C01_0000_0000_0000_0000_0000_0000_0000_0000_0001)
 WARM_UP_KEY = 0x9C01 << 64
 
 
-def warm_up_transactions() -> Tuple[
-    List[Bytes], Dict[Address, Account | None]
-]:
+def warm_up_transactions(
+    chain_id: int,
+) -> Tuple[List[Bytes], Dict[Address, Account | None]]:
     """
     Return eligible transactions of code-less senders, one per try, and
     the accounts they need at genesis.
@@ -141,6 +142,7 @@ def warm_up_transactions() -> Tuple[
         sender = EOA(key=WARM_UP_KEY + index + 1, nonce=0)
         accounts[Address(sender)] = Account(balance=10**18)
         tx = Transaction(
+            chain_id=chain_id,
             sender=sender,
             nonce=0,
             frames=[
@@ -196,6 +198,7 @@ AS_EXPECTED = "AS-EXPECTED"
 WRONG_BLOCK = "WRONG-BLOCK"
 """The client did not build the block a fixture step asked for."""
 BLOCK_FAILED = "BLOCK-TX-FAILED"
+BLOCK_UNCONFIRMED = "BLOCK-TX-UNCONFIRMED"
 """A transaction of a fixture step's block did not succeed."""
 
 
@@ -262,19 +265,21 @@ class PoolClient:
         alloc: Alloc,
         genesis: FixtureHeader,
         lane: str,
+        chain_id: int,
     ) -> None:
         """Start the client on `genesis`, make that its head, and dial."""
         if lane not in LANES:
             raise ValueError(f"lane is {lane!r}, not one of {LANES}")
         self.lane = lane
+        self.chain_id = chain_id
         self.sender: Optional[GossipPeer] = None
         self.senders: List[GossipPeer] = []
         self.fork = fork
         self.genesis = genesis
         self.chain = GenesisChain(genesis, [])
-        environment = build_hive_environment(fork, CHAIN_ID)
+        environment = build_hive_environment(fork, chain_id)
         # hive client scripts default the network id to 1337.
-        environment["HIVE_NETWORK_ID"] = str(CHAIN_ID)
+        environment["HIVE_NETWORK_ID"] = str(chain_id)
         client = hive_test.start_client(
             client_type=client_type,
             environment=environment,
@@ -338,7 +343,7 @@ class PoolClient:
             port=enode.port,
             remote_public_key=bytes.fromhex(enode.id),
             private_key=os.urandom(32),
-            network_id=CHAIN_ID,
+            network_id=self.chain_id,
             # Every fork of the network is active at genesis.
             fork_schedule=ForkSchedule(),
         )
@@ -411,6 +416,32 @@ class PoolClient:
             self.senders.append(self.sender)
         return self.sender
 
+    def _send_once(self, raw: Bytes) -> Dict[str, Any]:
+        """
+        Send `raw` with `eth_sendRawTransaction`, once.
+
+        The RPC classes send a request again when its reply is lost,
+        and a client answers the second copy "already known": a
+        refusal that is none.
+        """
+        response = requests.post(
+            f"http://{self.client.ip}:8545",
+            json=dict(
+                jsonrpc="2.0",
+                id=1,
+                method="eth_sendRawTransaction",
+                params=[raw.hex()],
+            ),
+            timeout=SEND_TIMEOUT,
+        )
+        response.raise_for_status()
+        answer = response.json()
+        if not isinstance(answer, dict) or not (
+            ("result" in answer) ^ ("error" in answer)
+        ):
+            raise ValueError(f"not a JSON-RPC reply: {answer!r}"[:200])
+        return answer
+
     def submit(self, raw: Bytes) -> Submission:
         """
         Hand `raw` to the client by this client's lane.
@@ -430,13 +461,13 @@ class PoolClient:
                     self.ensure_sender().send_transactions([raw])
                 submission.reply = SENT_AS_PEER
             else:
-                submission.reply = str(self.eth.send_raw_transaction(raw))
+                answer = self._send_once(raw)
+                if "error" in answer:
+                    submission.error = str(answer["error"])[:400]
+                else:
+                    submission.reply = str(answer["result"])
         except Exception as error:
-            text = str(error).split(" Transaction RLP=")[0][:400]
-            if isinstance(error.__cause__, JSONRPCError):
-                submission.error = text
-            else:
-                submission.failed = text
+            submission.failed = f"{type(error).__name__}: {error}"[:400]
         submission.seconds = time.monotonic() - started
         return submission
 

@@ -18,7 +18,6 @@ from hive.client import ClientType
 from hive.testing import HiveTest
 
 from execution_testing.fixtures import MempoolFixture
-from execution_testing.forks import Bogota
 from execution_testing.test_types import Alloc
 
 from ..execute.rpc.hive import build_genesis_header
@@ -28,11 +27,11 @@ from .harness import (
     LANES,
     NEVER_ANNOUNCED,
     OBSERVER_ERRORS,
+    TWIN_TIMEOUT,
     PoolClient,
     warm_up_transactions,
 )
 
-FORK = Bogota
 ROW_MARK = "pool_row"
 """`MAX_VERIFY_GAS` in the EIP text (EIPs 66cf1f2ba4)."""
 
@@ -73,6 +72,17 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help=(
             "Directory of filled `mempool_test` fixtures. Those with "
             "`steps` are replayed against every client."
+        ),
+    )
+    group.addoption(
+        "--pool-recheck-wait",
+        action="store",
+        dest="pool_recheck_wait",
+        type=float,
+        default=TWIN_TIMEOUT,
+        help=(
+            "Seconds a client is given after a new head to drop what the "
+            f"head invalidated. Default: {TWIN_TIMEOUT}."
         ),
     )
     group.addoption(
@@ -143,7 +153,10 @@ def pytest_configure(config: pytest.Config) -> None:
     if distributed(config):
         # Every process would start the report anew, and the tests of a
         # module share one client.
-        raise pytest.UsageError("the mempool tests run in one process")
+        raise pytest.UsageError(
+            "the mempool tests run in one process: for more, run one per "
+            "client and merge the reports (see merge.py)"
+        )
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
@@ -286,6 +299,7 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         config.getoption("pool_report"),
         [client.name for client in clients],
         config.getoption("submit_lane"),
+        config.getoption("pool_recheck_wait"),
     )
 
 
@@ -386,11 +400,13 @@ class PoolReport:
         directory: Path,
         clients: Sequence[str],
         lane: str,
+        recheck_wait: float,
     ) -> None:
         """Start an empty report in `directory` for a run of `clients`."""
         directory.mkdir(parents=True, exist_ok=True)
         self.directory = directory
         self.lane = lane
+        self.recheck_wait = recheck_wait
         self.clients = list(clients)
         self.records: List[Dict[str, Any]] = []
         self.answered = False
@@ -432,8 +448,13 @@ class PoolReport:
             by_client.setdefault(client, []).append(
                 cell(record.get("outcome", "no outcome"))
             )
+        rulesets = sorted(
+            {str(r["ruleset"]) for r in self.records if "ruleset" in r}
+        )
         lines = [
             f"Submitted by: {self.lane}.",
+            f"Rule sets of the fixtures: {', '.join(rulesets) or 'none'}.",
+            "Not applied to the clients: the fixtures' pool `policy`.",
             "",
             "| test | " + " | ".join(cell(c) for c in clients) + " |",
             "|---|" + "---|" * len(clients),
@@ -478,6 +499,7 @@ class PoolGroup:
     ) -> None:
         """Start nothing yet: each fixture gets a client of its own."""
         self.lane = report.lane
+        self.recheck_wait = report.recheck_wait
         self.hive_test = hive_test
         self.client_type = client_type
         self.report = report
@@ -490,8 +512,9 @@ class PoolGroup:
         The client is warmed up first: a client may not announce what it
         takes in the first seconds after a peer connects.
         """
-        assert int(fixture.head.number) == 0, "the head must be genesis"
-        warm_up, warm_up_accounts = warm_up_transactions()
+        fork = fixture.network
+        chain_id = int(fixture.config.chain_id)
+        warm_up, warm_up_accounts = warm_up_transactions(chain_id)
         base = Alloc.merge(
             Alloc.model_validate(
                 fixture.pre.model_dump(mode="json", by_alias=True)
@@ -499,14 +522,29 @@ class PoolGroup:
             Alloc(warm_up_accounts),
             key_collision_mode=Alloc.KeyCollisionMode.ERROR,
         )
-        alloc, genesis = build_genesis_header(FORK, base)
+        alloc, genesis = build_genesis_header(fork, base)
+        if int(fixture.head.number) != 0:
+            raise ValueError(
+                f"the fixture's head has number {fixture.head.number}: a "
+                "client starts on a genesis"
+            )
+        # Everything the fixture says of its head, the gas it used too:
+        # the next block's base fee follows from it.
         genesis = genesis.copy(
-            timestamp=int(fixture.head.timestamp),
-            gas_limit=int(fixture.head.gas_limit),
-            base_fee_per_gas=fixture.head.base_fee_per_gas,
+            **{
+                name: getattr(fixture.head, name)
+                for name in type(fixture.head).model_fields
+                if getattr(fixture.head, name) is not None
+            }
         )
         client = PoolClient(
-            self.hive_test, self.client_type, FORK, alloc, genesis, self.lane
+            self.hive_test,
+            self.client_type,
+            fork,
+            alloc,
+            genesis,
+            self.lane,
+            chain_id,
         )
         record: Dict[str, Any] = dict(
             client=self.client_type.name, test=f"warm_up_{self.started}"
