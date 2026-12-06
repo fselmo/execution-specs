@@ -11,10 +11,10 @@ from .. import harness, plugin
 from ..harness import (
     ANNOUNCED_FORBIDDEN,
     BOTH_SILENT,
-    INCONCLUSIVE,
     POOL_EMPTIED,
     SERVED_FORBIDDEN,
     TWIN_UNSEEN,
+    UNREADABLE,
     Side,
     Submission,
 )
@@ -141,16 +141,16 @@ HELD: Any = dict(announced=True, served=True)
             [step_side(2)],
             [],
             [],
-            INCONCLUSIVE,
+            UNREADABLE,
         ),
         (
             [step_side(1, **HELD)],
             [step_side(2, reply=None, failed="reset")],
             [],
             [],
-            INCONCLUSIVE,
+            UNREADABLE,
         ),
-        ([step_side(1, served=None)], [], [], [], INCONCLUSIVE),
+        ([step_side(1, served=None)], [], [], [], UNREADABLE),
     ],
 )
 def test_expect_outcome(
