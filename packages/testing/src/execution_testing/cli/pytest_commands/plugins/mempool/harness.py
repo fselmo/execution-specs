@@ -518,7 +518,10 @@ class PoolClient:
         return submission
 
     def advance_head(
-        self, timestamp: int, transactions: Optional[Sequence[Bytes]] = None
+        self,
+        timestamp: int,
+        transactions: Optional[Sequence[Bytes]] = None,
+        fee_recipient: Optional[Address] = None,
     ) -> List[Hash]:
         """
         Have the client build a block stamped `timestamp` and make it
@@ -541,6 +544,7 @@ class PoolClient:
             timestamp=timestamp,
             target_gas_limit=int(head["gasLimit"], 16),
             slot_number=slot_number,
+            suggested_fee_recipient=fee_recipient,
         )
         new_version = fork.engine_new_payload_version()
         assert new_version is not None

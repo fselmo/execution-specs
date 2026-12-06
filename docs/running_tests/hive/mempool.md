@@ -38,15 +38,15 @@ Options:
 
 `report/table.md` has one row per fixture and one column per client, under a few lines that say how the run was made. `report/results.jsonl` has the detail of every row: what each `expect` step saw, every submission the client refused or never received (`not_taken`), the receipt status of a block's transactions, and `settled_after`, the seconds from a new head until the pool agreed with it. Before each fixture the client is warmed up with a few plain transfers of the consumer's own, which stay in its pool; `results.jsonl` has a `warm_up_N` row for each.
 
-A row has one of four outcomes, followed by what was seen when it is not the first:
+A row has one of five outcomes, followed by what was seen when it is not the first:
 
 | Outcome | Test | Meaning |
 | --- | --- | --- |
 | `AS-EXPECTED` | passes | The client held what every `expect` step says. |
 | `HELD-FORBIDDEN` | fails | The client announced or returned by hash a transaction expected not pending, or holds more of a group than its limit. |
 | `MISSING-PENDING` | fails | The client does not hold a transaction expected pending: it refused it, accepted it and never showed it, or dropped it. |
-| `INCONCLUSIVE` | fails | The run could not tell: a submission never arrived, the peer connection failed, or a transaction of an `advanceHead` block did not succeed or has no receipt status. |
-| `UNSUPPORTED` | skipped | The client did not build the block an `advanceHead` step asked for. It needs `testing_buildBlockV1`. |
+| `INCONCLUSIVE` | fails | The run could not tell: a submission never arrived, the peer connection failed, a transaction of an `advanceHead` block did not succeed or has no receipt status, or the new head is not the block the fixture was filled with. |
+| `UNSUPPORTED` | skipped | The client did not build the block an `advanceHead` step asked for, as a client without `testing_buildBlockV1` cannot. |
 
 `MISSING-PENDING` fails although no rule obliges a client to take a transaction: the fixture expects it, and a client that takes nothing would otherwise pass for one that was never tested. The client's answer is in `results.jsonl`. Hive records a skipped test as failed, so read the table, not Hive's pass count.
 
@@ -55,5 +55,6 @@ A row can also say `ERROR` (the client did not start, or the run broke; the reas
 ## Limits
 
 - The fixture's pool `policy` is not applied to the clients.
-- The client starts on a genesis that used no gas and no blob gas, since a client may refuse to start on one that did, or ignore it. The fixture's head used both so that fees carry over unchanged, so the next block's fees on the client can be lower than the fixture's `nextBlock` says.
+- The client starts on a genesis that used no gas and no blob gas, since a client may refuse to start on one that did, or ignore it. The fixture's head used both so that fees carry over unchanged. The consumer therefore compares every new head on the client (number, timestamp, base fee, excess blob gas) with the block the fixture was filled with, and ends the replay as `INCONCLUSIVE` when they differ. With the default base fee they do not.
+- When the consumer's canary is refused, the row reads `MISSING-PENDING` although the fixture's own transaction was correctly absent.
 - A fixture whose head is not block 0 is refused.

@@ -286,3 +286,21 @@ def test_a_send_that_never_arrived_is_no_answer() -> None:
     submission = rpc_raising(ConnectionError("refused")).submit(RAW)
     assert submission.failed and "refused" in submission.failed
     assert submission.error is None
+
+
+def test_what_a_client_did_not_take_is_counted_by_its_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refusals and lost sends are told apart; what was taken is left out."""
+    lost = harness.requests.ConnectionError("reset")
+    refusal = {"id": 1, "error": REFUSAL}
+    taken = {"id": 1, "result": "0xab"}
+    client = posting(monkeypatch, refusal, refusal, lost, taken)
+    for number in range(4):
+        client.submit(RAW + bytes([number]))
+    counts = client.not_taken()
+    assert sorted(counts.values()) == [1, 2]
+    (refused,) = [why for why in counts if why.startswith("refused: ")]
+    assert "nonce too low" in refused and counts[refused] == 2
+    (never,) = [why for why in counts if why.startswith("never arrived: ")]
+    assert "reset" in never
