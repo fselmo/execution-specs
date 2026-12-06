@@ -67,6 +67,7 @@
               * [Client Configuration](running_tests/hive/client_config.md)
               * [Common Options](running_tests/hive/common_options.md)
               * [Development Mode](running_tests/hive/dev_mode.md)
+              * [Mempool Tests (Draft)](running_tests/hive/mempool.md)
               * [Viewing Results](running_tests/hive/hiveview.md)
               * [CI Integration](running_tests/hive/ci_integration.md)
               * [Simulator Images](running_tests/hive/images/index.md)
