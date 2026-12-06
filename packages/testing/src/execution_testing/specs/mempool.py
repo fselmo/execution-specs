@@ -39,8 +39,7 @@ from .debugging import print_traces
 from .helpers import verify_transactions
 
 HEAD_BLOCK_TIME = 12
-"""Seconds from a head to the block after it."""
-"""Seconds between the head block and the next block."""
+"""Seconds between a head and the block after it."""
 
 
 class _Step(BaseModel):
@@ -220,26 +219,32 @@ class MempoolTest(BaseTest):
         fork: Fork,
         env: Environment,
         pre_alloc: Alloc,
+        blocks: Sequence[Any] = (),
     ) -> None:
         """
-        Run `tx` alone in the next block: the execution specification must
-        raise its `error`, and accept it when there is none.
+        Run `tx` in the next block, after the transactions of `blocks`:
+        the execution specification must raise its `error`, and accept
+        it when there is none.
         """
+        if blocks:
+            # A block needs a parent hash to name; any will do.
+            env = env.copy(block_hashes={int(env.number) - 1: 1})
         transition_tool_output = t8n.evaluate(
             transition_tool_data=TransitionTool.TransitionToolData(
                 alloc=pre_alloc,
-                txs=[tx],
+                txs=[*blocks, tx],
                 env=env,
                 fork=fork,
                 chain_id=self.chain_id,
                 reward=0,
                 blob_schedule=fork.blob_schedule(),
-                state_test=True,
+                # More than one transaction: not a state test.
+                state_test=not blocks,
             ),
         )
         try:
             verify_transactions(
-                txs=[tx],
+                txs=[*blocks, tx],
                 result=transition_tool_output.result,
                 transition_tool_exceptions_reliable=t8n.exception_mapper.reliable,
             )
@@ -331,19 +336,11 @@ class MempoolTest(BaseTest):
                         "a transaction is submitted once: clients remember "
                         "the hashes they have seen"
                     )
-                    if heads:
-                        # After a new head the transaction meets the state
-                        # and the time that head left.
-                        assert self._rejected_after(
-                            t8n, mined, sign(tx), fork, after, pre_alloc
-                        ) == (tx.error is not None), (
-                            "a transaction submitted after a new head is "
-                            "valid in the next block unless it has an error"
-                        )
-                    else:
-                        self._check_against_spec(
-                            t8n, sign(tx), fork, env, pre_alloc
-                        )
+                    # After a new head the transaction meets the state
+                    # and the time that head left.
+                    self._check_against_spec(
+                        t8n, sign(tx), fork, after, pre_alloc, mined
+                    )
                     pooled[id(tx)] = heads
                 steps.append(
                     FixtureStep(

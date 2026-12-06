@@ -78,6 +78,7 @@ class ScriptedClient:
         self.blank_after_head: int = script.get("blank", 0)
         self.wrong_block: bool = script.get("wrong_block", False)
         self.block_status: Optional[int] = script.get("block_status", 1)
+        self.statuses: Optional[List[Optional[int]]] = script.get("statuses")
         self.dead: bool = script.get("dead", False)
         self.pool: List[Bytes] = []
         self.pool_before_head: List[Bytes] = []
@@ -121,7 +122,17 @@ class ScriptedClient:
 
     def receipt_statuses(self, hashes: Sequence[Hash]) -> List[Optional[int]]:
         """Return the scripted status for each transaction of a block."""
+        if self.statuses is not None:
+            return list(self.statuses)
         return [self.block_status for _ in hashes]
+
+    def not_taken(self) -> Dict[str, int]:
+        """Count what the script refused or lost."""
+        return {
+            name: len(raws)
+            for name, raws in (("refused", self.refuse), ("lost", self.lose))
+            if raws
+        }
 
     def close(self) -> None:
         """Record the close."""
@@ -177,10 +188,11 @@ def replay(
     **script: Any,
 ) -> Any:
     """Replay `steps` on a scripted client; return how it ended and its row."""
+    wait = script.pop("wait", 0.05)
     client = ScriptedClient(**script)
-    report = PoolReport(tmp_path, ["geth"], "rpc", 0.05)
+    report = PoolReport(tmp_path, ["geth"], "rpc", wait)
     group: Any = SimpleNamespace(
-        start=lambda _fixture: client, report=report, recheck_wait=0.05
+        start=lambda _fixture: client, report=report, recheck_wait=wait
     )
     fixture: Any = SimpleNamespace(
         steps=steps,
@@ -338,7 +350,9 @@ def test_replay_records_when_the_pool_agreed_with_the_head(
     played = replay(tmp_path / "settles", monkeypatch, HEAD_MOVES, evict=[A])
     before, after = played.row["steps"]
     assert before["settled_after"] is None
-    assert after["settled_after"] > 0
+    # The clock here moves three seconds each time it is read: read
+    # once at the head and once when the pool agreed.
+    assert after["settled_after"] in (3.0, 6.0, 9.0, 12.0)
     assert played.row["ruleset"] == "a-ruleset"
     clock = iter(range(0, 10_000, 3))
     played = replay(tmp_path / "never", monkeypatch, HEAD_MOVES)
@@ -352,6 +366,68 @@ def test_the_table_names_the_rule_sets(tmp_path: Path) -> None:
     report.add(client="geth", test="one", outcome="KEPT", ruleset="b-rules")
     report.add(client="geth", test="two", outcome="KEPT", ruleset="a-rules")
     report.close()
-    lines = (tmp_path / "table.md").read_text().splitlines()
-    assert lines[1] == "Rule sets of the fixtures: a-rules, b-rules."
-    assert "policy" in lines[2] and "gas their head used" in lines[2]
+    said = (tmp_path / "table.md").read_text().split("\n\n")[0]
+    assert "Rule sets of the fixtures: a-rules, b-rules." in said
+    assert "Seconds given to re-check after a new head: 8.0." in said
+    assert "policy" in said and "blob gas their head used" in said
+
+
+@pytest.mark.parametrize("wait", [-1.0, float("inf"), float("nan")])
+def test_a_wait_that_is_no_time_is_refused(
+    tmp_path: Path, wait: float
+) -> None:
+    """A wait decides outcomes: it is a number of seconds, or the run stops."""
+    with pytest.raises(pytest.UsageError, match="--pool-recheck-wait"):
+        PoolReport(tmp_path, ["geth"], "rpc", wait)
+
+
+def test_the_wait_given_is_the_wait_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no time to re-check, a pool that lags is caught lagging."""
+    played = replay(tmp_path, monkeypatch, HEAD_MOVES, evict=[A], lag=3)
+    assert played.row["outcome"] == harness.AS_EXPECTED
+    played = replay(
+        tmp_path / "none", monkeypatch, HEAD_MOVES, wait=0, evict=[A], lag=3
+    )
+    assert played.row["outcome"] == harness.SERVED_FORBIDDEN
+
+
+def test_a_row_names_every_submission_not_taken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Also one no `expect` names, and one that never arrived."""
+    steps = [FixtureStep(submit=[A, B, C]), expect(pending=[A])]
+    played = replay(tmp_path, monkeypatch, steps, refuse=[B], lose=[C])
+    assert played.row["outcome"] == harness.AS_EXPECTED
+    assert played.row["not_taken"] == {"refused": 1, "lost": 1}
+    played = replay(tmp_path / "lost", monkeypatch, steps, lose=[A])
+    assert played.row["outcome"] == harness.INCONCLUSIVE
+    assert played.row["not_taken"] == {"lost": 1}
+
+
+@pytest.mark.parametrize(
+    "statuses,outcome",
+    [
+        ([0, None], harness.BLOCK_FAILED),
+        ([None, 1], harness.BLOCK_UNCONFIRMED),
+        ([1, 2], harness.BLOCK_FAILED),
+    ],
+)
+def test_a_block_is_judged_by_all_its_transactions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    statuses: List[Optional[int]],
+    outcome: str,
+) -> None:
+    """One failure is a failure; else one unknown is unknown."""
+    steps = [
+        FixtureStep(submit=[A, B]),
+        expect(pending=[A, B]),
+        FixtureStep(
+            advance_head=FixtureAdvanceHead(timestamp=100, transactions=[C, C])
+        ),
+        expect(pending=[B], not_pending=[A]),
+    ]
+    played = replay(tmp_path, monkeypatch, steps, evict=[A], statuses=statuses)
+    assert played.row["outcome"] == outcome

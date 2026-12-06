@@ -45,6 +45,7 @@ def lane_client(lane: str, *to_dial: FakeSender) -> Any:
     client.lane = lane
     client.sender = None
     client.senders = []
+    client.submissions = []
     client.observer = None
     client.rpc_sent = []
     dials = list(to_dial)
@@ -167,17 +168,25 @@ def test_a_client_refusal_is_its_answer() -> None:
     assert submission.failed is None and submission.reply is None
 
 
+NOT_JSON = object()
+
+
 class FakeResponse:
     """What `requests.post` returned."""
 
-    def __init__(self, body: Any) -> None:
+    def __init__(self, body: Any, status: int = 200) -> None:
         self.body = body
+        self.status = status
 
     def raise_for_status(self) -> None:
-        """Every reply came with status 200."""
+        """Raise for a status that is no success."""
+        if self.status >= 400:
+            raise harness.requests.HTTPError(f"status {self.status}")
 
     def json(self) -> Any:
-        """Return the body."""
+        """Return the body, if it is JSON."""
+        if self.body is NOT_JSON:
+            raise ValueError("no JSON")
         return self.body
 
 
@@ -185,6 +194,7 @@ def posting(monkeypatch: pytest.MonkeyPatch, *replies: Any) -> Any:
     """Return a client whose HTTP posts are answered by `replies`."""
     client: Any = PoolClient.__new__(PoolClient)
     client.lane = "rpc"
+    client.submissions = []
     client.client = SimpleNamespace(ip="10.0.0.9")
     client.posts = []
     answers = list(replies)
@@ -194,6 +204,8 @@ def posting(monkeypatch: pytest.MonkeyPatch, *replies: Any) -> Any:
         answer = answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
+        if isinstance(answer, FakeResponse):
+            return answer
         return FakeResponse(answer)
 
     monkeypatch.setattr(harness.requests, "post", post)
@@ -203,18 +215,62 @@ def posting(monkeypatch: pytest.MonkeyPatch, *replies: Any) -> Any:
 def test_a_transaction_is_posted_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """A lost reply is a failed send: a second copy would be refused."""
     lost = harness.requests.ConnectionError("reset")
-    client = posting(monkeypatch, lost, {"result": "0xab"})
+    client = posting(monkeypatch, lost, {"id": 1, "result": "0xab"})
     submission = client.submit(RAW)
     assert submission.failed and "reset" in submission.failed
     assert submission.reply is None and submission.error is None
-    ((url, body, _),) = client.posts
+    ((url, body, timeout),) = client.posts
+    assert timeout == harness.SEND_TIMEOUT
+    taken = posting(monkeypatch, {"id": 1, "result": "0xab"})
+    assert taken.submit(RAW).reply == "0xab"
     assert url == "http://10.0.0.9:8545"
     assert body["method"] == "eth_sendRawTransaction"
     assert body["params"] == ["0x" + bytes(RAW).hex()]
 
 
+REFUSAL = {"code": -32000, "message": "nonce too low"}
+
+
 @pytest.mark.parametrize(
-    "body", [[], {}, {"result": "0xab", "error": {}}, {"id": 1}]
+    "reply",
+    [
+        {"id": 1, "error": REFUSAL},
+        # JSON-RPC 1.0 style, and a refusal sent with an HTTP error.
+        {"id": 1, "error": REFUSAL, "result": None},
+        FakeResponse({"id": 1, "error": REFUSAL}, status=400),
+    ],
+)
+def test_a_refusal_is_one_however_it_is_sent(
+    monkeypatch: pytest.MonkeyPatch, reply: Any
+) -> None:
+    """What the client says against a transaction is its answer."""
+    submission = posting(monkeypatch, reply).submit(RAW)
+    assert submission.error and "nonce too low" in submission.error
+    assert submission.reply is None and submission.failed is None
+
+
+def test_a_bare_http_error_is_a_failed_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A status with no JSON-RPC answer says nothing of the transaction."""
+    reply = FakeResponse(NOT_JSON, status=502)
+    submission = posting(monkeypatch, reply).submit(RAW)
+    assert submission.failed and "status 502" in submission.failed
+    assert submission.reply is None and submission.error is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        [],
+        {},
+        {"id": 1},
+        {"id": 1, "result": "0xab", "error": REFUSAL},
+        # Neither taken nor refused, and an answer to another request.
+        {"id": 1, "result": None},
+        {"id": 1, "error": None},
+        {"id": 2, "result": "0xab"},
+    ],
 )
 def test_a_reply_that_is_no_answer_is_a_failed_send(
     monkeypatch: pytest.MonkeyPatch, body: Any

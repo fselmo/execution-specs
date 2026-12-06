@@ -158,6 +158,7 @@ def fixture_steps(
                 ):
                     settled = round(time.monotonic() - head_at, 1)
             except OBSERVER_ERRORS as error:
+                record["not_taken"] = client.not_taken()
                 inconclusive(pool_report, record, f"step {index}: {error}")
             for wanted in [*absent, *expect.pending]:
                 sides[wanted].served = wanted in served
@@ -174,11 +175,6 @@ def fixture_steps(
                 ],
                 sorted(held_before),
             )
-            refused: Dict[str, int] = {}
-            for wanted in [*absent, *expect.pending]:
-                answer = sides[wanted].submission.error
-                if answer is not None:
-                    refused[answer] = refused.get(answer, 0) + 1
             record["steps"].append(
                 dict(
                     step=index,
@@ -188,7 +184,6 @@ def fixture_steps(
                     pending_seen=sum(
                         1 for h in expect.pending if sides[h].served
                     ),
-                    refused=refused,
                     # Seconds from the last new head until the pool
                     # agreed with it; none if it never did, or no head.
                     settled_after=settled,
@@ -199,6 +194,9 @@ def fixture_steps(
             # Whatever was served is held, named pending or under a limit:
             # its announcement is old news at the next step.
             held_before |= {h for h in asked if sides[h].served}
+        # Every submission the client refused or never got, named in
+        # an `expect` or not.
+        record["not_taken"] = client.not_taken()
         pool_report.add(outcome=outcome, **record)
         print(outcome, record)
         if outcome in FAILING_ROWS:
