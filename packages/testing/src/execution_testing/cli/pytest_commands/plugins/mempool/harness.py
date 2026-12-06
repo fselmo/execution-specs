@@ -276,6 +276,7 @@ class PoolClient:
             raise ValueError(f"lane is {lane!r}, not one of {LANES}")
         self.lane = lane
         self.chain_id = chain_id
+        self.submissions: List[Submission] = []
         self.sender: Optional[GossipPeer] = None
         self.senders: List[GossipPeer] = []
         self.fork = fork
@@ -382,6 +383,19 @@ class PoolClient:
             self.observers.append(self.observer)
         return self.observer
 
+    def not_taken(self) -> Dict[str, int]:
+        """Count, by what was answered, the submissions the client lacks."""
+        counts: Dict[str, int] = {}
+        for submission in self.submissions:
+            if submission.error is not None:
+                why = f"refused: {submission.error}"
+            elif submission.failed is not None:
+                why = f"never arrived: {submission.failed}"
+            else:
+                continue
+            counts[why] = counts.get(why, 0) + 1
+        return counts
+
     def sighted(self, wanted: Hash) -> bool:
         """Whether any observer of this client was ever told of `wanted`."""
         return any(
@@ -438,13 +452,23 @@ class PoolClient:
             ),
             timeout=SEND_TIMEOUT,
         )
-        response.raise_for_status()
-        answer = response.json()
-        if not isinstance(answer, dict) or not (
-            ("result" in answer) ^ ("error" in answer)
-        ):
+        try:
+            answer = response.json()
+        except ValueError:
+            answer = None
+        if not isinstance(answer, dict) or answer.get("id") != 1:
+            # Not an answer to this request: the status says why, if
+            # anything does.
+            response.raise_for_status()
             raise ValueError(f"not a JSON-RPC reply: {answer!r}"[:200])
-        return answer
+        refusal, taken = answer.get("error"), answer.get("result")
+        # A refusal is one whatever status it came with, and whether
+        # or not a null `result` rides along.
+        if refusal is not None and taken is None:
+            return dict(error=refusal)
+        if isinstance(taken, str) and refusal is None:
+            return dict(result=taken)
+        raise ValueError(f"not a JSON-RPC reply: {answer!r}"[:200])
 
     def submit(self, raw: Bytes) -> Submission:
         """
@@ -473,6 +497,7 @@ class PoolClient:
         except Exception as error:
             submission.failed = f"{type(error).__name__}: {error}"[:400]
         submission.seconds = time.monotonic() - started
+        self.submissions.append(submission)
         return submission
 
     def advance_head(

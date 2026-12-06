@@ -55,6 +55,55 @@ def test_sload_in_validation_prefix(
 - `rules`: IDs of the admission rules the test exercises, from the EIP directory's `MempoolRule`. A valid transaction that is not broadcast must name the rules it breaks.
 - `mempool_ruleset`: the versioned name of the admission rule set the expectation assumes. Optional: the `mempool_ruleset` fixture in `tests/mempool/conftest.py` provides it (`public-mempool-v1`). A tree for another rule set overrides the fixture in its own `conftest.py`. A test can also pass it, or parametrize `mempool_ruleset` to fill once per rule set; the test function then takes `mempool_ruleset` as an argument.
 
+## A test with steps
+
+A rule that depends on other pooled transactions, or on a head that moves, is written as `steps` in place of `tx` and `broadcast`:
+
+```python
+def test_expired_transaction_is_dropped(
+    mempool_test: MempoolTestFiller,
+    pre: Alloc,
+    env: Environment,
+    head_timestamp: int,
+) -> None:
+    """Drop a transaction once the head passes its deadline."""
+    deadline = head_timestamp + 7_200
+    expiry = Frame(
+        mode=FrameMode.VERIFY,
+        flags=0,
+        target=Address(EXPIRY_VERIFIER_ADDRESS),
+        gas_limit=30_000,
+        state_gas_limit=0,
+        data=deadline.to_bytes(8, "big"),
+    )
+    expiring = frame_tx(pre, before=[expiry])
+    control = frame_tx(pre)
+    mempool_test(
+        env=env,
+        pre=pre,
+        steps=[
+            Submit(txs=[expiring, control]),
+            Expect(pending=[expiring, control]),
+            AdvanceHead(timestamp=deadline + 1),
+            Expect(pending=[control], not_pending=[expiring]),
+        ],
+        rules=[MempoolRule.EXPIRED],
+    )
+```
+
+`frame_tx` is a builder from `tests/mempool/bogota/builders.py`; `env` and `head_timestamp` are fixtures from `tests/mempool/conftest.py`.
+
+- `Submit(txs)` hands transactions to the pool, in order.
+- `AdvanceHead(timestamp, txs)` makes a block with exactly `txs` the new head. They need not have been submitted.
+- `Expect(pending, not_pending, at_most)` says what the pool holds. `at_most=[(count, group)]` bounds how many of `group` may be pending, for a rule that does not say which.
+
+The fill refuses a test a consumer could not judge. The main rules:
+
+- An `Expect` that names an absence (`not_pending` or `at_most`) also names a `pending` control, since a consumer that watches a node cannot tell an absent transaction from a node it cannot see.
+- A transaction expected gone after a new head was expected pending before it, or was submitted after it.
+- After a new head, the execution specification is asked about every expectation, with the transactions of all heads so far run first: a transaction expected pending must still be valid in the next block, and one expected gone must not be.
+- A limit is only judged before the first new head.
+
 ## What the fill checks
 
 When filling, the framework runs the transaction against the execution specification for the next block, and fails the fill unless the result matches the expectation:

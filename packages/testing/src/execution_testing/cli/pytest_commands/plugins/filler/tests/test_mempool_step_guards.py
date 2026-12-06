@@ -24,6 +24,7 @@ MODULE_TEMPLATE = textwrap.dedent(
         MempoolTestFiller,
         Submit,
         Transaction,
+        TransactionException,
     )
 
     HEAD = 988
@@ -39,6 +40,20 @@ MODULE_TEMPLATE = textwrap.dedent(
         control = Transaction(sender=pre.fund_eoa(), to=to)
         unrelated = Transaction(sender=pre.fund_eoa(), to=to)
         ahead = Transaction(sender=pre.fund_eoa(), nonce=5, to=to)
+        stale = Transaction(
+            sender=sender,
+            nonce=0,
+            to=to,
+            value=3,
+            error=TransactionException.NONCE_MISMATCH_TOO_LOW,
+        )
+        stale_for_another_reason = Transaction(
+            sender=sender,
+            nonce=0,
+            to=to,
+            value=4,
+            error=TransactionException.INSUFFICIENT_ACCOUNT_FUNDS,
+        )
         mempool_test(
             env=Environment(timestamp=HEAD + 12),
             pre=pre,
@@ -96,6 +111,13 @@ def fill(pytester: pytest.Pytester, steps: str) -> pytest.RunResult:
             "Expect(pending=[control, next_nonce])",
             id="submitted_after_the_block_it_builds_on",
         ),
+        pytest.param(
+            "Submit(txs=[control]), Expect(pending=[control]), "
+            "AdvanceHead(timestamp=HEAD + 12, txs=[first]), "
+            "Submit(txs=[stale]), "
+            "Expect(pending=[control], not_pending=[stale])",
+            id="submitted_late_with_the_error_it_meets",
+        ),
     ],
 )
 def test_steps_the_specification_agrees_with(
@@ -140,8 +162,17 @@ def test_steps_the_specification_agrees_with(
             "AdvanceHead(timestamp=HEAD + 12, txs=[first]), "
             "Submit(txs=[same_nonce]), "
             "Expect(pending=[control, same_nonce])",
-            "submitted after a new head is valid in the next block",
+            "nonce too low",
             id="submitted_after_the_block_that_spent_its_nonce",
+        ),
+        pytest.param(
+            "Submit(txs=[control]), Expect(pending=[control]), "
+            "AdvanceHead(timestamp=HEAD + 12, txs=[first]), "
+            "Submit(txs=[stale_for_another_reason]), "
+            "Expect(pending=[control], "
+            "not_pending=[stale_for_another_reason])",
+            "INSUFFICIENT_ACCOUNT_FUNDS",
+            id="submitted_late_with_the_wrong_error",
         ),
     ],
 )
