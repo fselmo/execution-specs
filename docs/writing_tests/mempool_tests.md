@@ -1,6 +1,6 @@
 # Mempool Tests (Draft)
 
-Mempool tests check whether a client admits a single transaction to an empty transaction pool and broadcasts it. They produce [Mempool Test](../running_tests/test_formats/mempool_test.md) fixtures through the `mempool_test` filler.
+Mempool tests check whether a client admits a single transaction to an empty transaction pool and broadcasts it, or what its pool holds after a list of steps. They produce [Mempool Test](../running_tests/test_formats/mempool_test.md) fixtures through the `mempool_test` filler.
 
 ## Where the tests live
 
@@ -103,6 +103,11 @@ The fill refuses a test a consumer could not judge. The main rules:
 - A transaction expected gone after a new head was expected pending before it, or was submitted after it.
 - Every new head is run as a block on the state the head before it left, and its transactions must be valid and succeed. After it, the execution specification is asked about every expectation: a transaction expected pending must still be valid in the block after the new head, and one expected gone must not be. That block is 12 seconds after the head, with the fees the head's gas gives it.
 - A limit is only judged before the first new head.
+
+What steps cannot express yet:
+
+- Every expectation is judged alone on the state the last head left. A transaction that is valid only after another pooled one, such as the second nonce of a sender, cannot be expected pending.
+- A new head's block carries no withdrawals, and its transactions must not depend on the hash of an earlier block: the fill does not know it.
 
 ## What the fill checks
 

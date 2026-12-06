@@ -8,9 +8,13 @@ from execution_testing.base_types import Hash
 from execution_testing.exceptions import TransactionException
 from execution_testing.fixtures.mempool import (
     FixtureExpect,
+    FixtureHead,
+    FixtureNextBlock,
     FixturePendingLimit,
     FixtureStep,
+    MempoolFixture,
 )
+from execution_testing.fixtures.state import FixtureConfig
 from execution_testing.forks import Bogota
 from execution_testing.test_types import (
     EOA,
@@ -457,3 +461,30 @@ def test_a_head_records_the_block_after_it(spec: Any) -> None:
     assert [
         (int(h.next_block.number), int(h.next_block.timestamp)) for h in heads
     ] == [(int(ENV.number) + 1, HEAD + 52), (int(ENV.number) + 2, HEAD + 102)]
+
+
+def test_a_fixture_is_one_shape() -> None:
+    """A consumer is not handed a fixture it could pass without looking."""
+    expect = FixtureStep(expect=FixtureExpect(pending=[Hash(1)]))
+    submit = FixtureStep(submit=[b"\x01"])
+    base: Any = dict(
+        network=Bogota,
+        config=FixtureConfig(),
+        head=FixtureHead(number=0, timestamp=1, gas_limit=1, gas_used=0),
+        next_block=FixtureNextBlock(number=1, timestamp=13),
+        pre=Alloc(),
+        mempool_ruleset="a-ruleset",
+    )
+    MempoolFixture(**base, steps=[submit, expect])
+    MempoolFixture(**base, transaction=b"\x01", broadcast=False)
+    shapes: List[Any] = [
+        (dict(), "or `steps`"),
+        (dict(transaction=b"\x01"), "or `steps`"),
+        (dict(steps=[]), "last step states"),
+        (dict(steps=[submit]), "last step states"),
+        (dict(steps=[submit, expect], broadcast=True), "`steps` replaces"),
+        (dict(steps=[submit, expect], transaction=b"\x01"), "replaces"),
+    ]
+    for shape, message in shapes:
+        with pytest.raises(ValueError, match=message):
+            MempoolFixture(**base, **shape)

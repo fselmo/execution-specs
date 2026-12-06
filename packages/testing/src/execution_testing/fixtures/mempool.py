@@ -5,6 +5,7 @@ from typing import ClassVar, List
 from pydantic import Field, model_validator
 
 from execution_testing.base_types import (
+    Address,
     Alloc,
     Bytes,
     CamelModel,
@@ -53,6 +54,8 @@ class FixtureAdvanceHead(CamelModel):
     The transactions of the block, in order; none for an empty block.
     Every one of them is valid in it and succeeds.
     """
+    fee_recipient: Address
+    """The fee recipient of the block."""
     next_block: FixtureNextBlock
     """The block after the new head, which the pool then validates against."""
 
@@ -128,6 +131,23 @@ class MempoolFixture(BaseFixture):
     place of `txbytes` and `broadcast`.
     """
     mempool_ruleset: str
+
+    @model_validator(mode="after")
+    def _one_shape(self) -> "MempoolFixture":
+        """
+        Refuse a fixture a consumer could read two ways, or pass without
+        having looked: it is one transaction and whether it is
+        broadcast, or steps that end by saying what the pool holds.
+        """
+        single = self.transaction is not None and self.broadcast is not None
+        if self.steps is None:
+            if not single:
+                raise ValueError("give `txbytes` and `broadcast`, or `steps`")
+        elif self.transaction is not None or self.broadcast is not None:
+            raise ValueError("`steps` replaces `txbytes` and `broadcast`")
+        elif not self.steps or self.steps[-1].expect is None:
+            raise ValueError("the last step states what the pool holds")
+        return self
 
     def get_fork(self) -> Fork | TransitionFork | None:
         """Return the fork of the fixture."""
