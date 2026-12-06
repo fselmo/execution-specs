@@ -182,7 +182,9 @@ def test_stepped_fixtures_are_found_by_a_short_id(tmp_path: Path) -> None:
 
 def test_warm_up_transactions_bring_their_accounts() -> None:
     """Each warm-up transaction has a funded sender of its own."""
-    transactions, accounts = harness.warm_up_transactions()
+    transactions, accounts = harness.warm_up_transactions(1)
+    # Signed for the chain they are sent on.
+    assert not set(transactions) & set(harness.warm_up_transactions(7)[0])
     assert len(transactions) == harness.WARM_UP_COUNT == len(set(transactions))
     assert len(accounts) == harness.WARM_UP_COUNT + 1
     assert all(raw[0] == 0x06 for raw in transactions)
