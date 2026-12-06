@@ -3,6 +3,7 @@ Test the fill-time checks on a mempool test's steps that need the
 execution specification's answer: what is still valid after a new head.
 """
 
+import json
 import textwrap
 
 import pytest
@@ -21,6 +22,7 @@ MODULE_TEMPLATE = textwrap.dedent(
         Alloc,
         Environment,
         Expect,
+        Op,
         MempoolTestFiller,
         Submit,
         Transaction,
@@ -40,6 +42,23 @@ MODULE_TEMPLATE = textwrap.dedent(
         control = Transaction(sender=pre.fund_eoa(), to=to)
         unrelated = Transaction(sender=pre.fund_eoa(), to=to)
         ahead = Transaction(sender=pre.fund_eoa(), nonce=5, to=to)
+        cheap = Transaction(
+            sender=pre.fund_eoa(),
+            to=to,
+            max_fee_per_gas=15,
+            max_priority_fee_per_gas=0,
+        )
+        rich = Transaction(
+            sender=pre.fund_eoa(),
+            to=to,
+            max_fee_per_gas=20,
+            max_priority_fee_per_gas=0,
+        )
+        reverting = Transaction(
+            sender=pre.fund_eoa(),
+            to=pre.deploy_contract(Op.REVERT(0, 0)),
+            gas_limit=100_000,
+        )
         stale = Transaction(
             sender=sender,
             nonce=0,
@@ -55,7 +74,7 @@ MODULE_TEMPLATE = textwrap.dedent(
             error=TransactionException.INSUFFICIENT_ACCOUNT_FUNDS,
         )
         mempool_test(
-            env=Environment(timestamp=HEAD + 12),
+            env=Environment(timestamp=HEAD + 12{env}),
             pre=pre,
             steps={steps},
             rules=["A_RULE"],
@@ -71,12 +90,16 @@ GONE = "Expect(pending=[control], not_pending=[first])"
 KEPT = "Expect(pending=[control, first])"
 
 
-def fill(pytester: pytest.Pytester, steps: str) -> pytest.RunResult:
-    """Fill a single mempool test made of `steps`."""
+def fill(
+    pytester: pytest.Pytester, steps: str, env: str = ""
+) -> pytest.RunResult:
+    """Fill a single mempool test made of `steps`, in the block `env`."""
     module_dir = pytester.path / TEST_MODULE_DIR
     module_dir.mkdir(parents=True)
     module = module_dir / "test_dummy.py"
-    module.write_text(MODULE_TEMPLATE.format(fork=FORK, steps=f"[{steps}]"))
+    module.write_text(
+        MODULE_TEMPLATE.format(fork=FORK, steps=f"[{steps}]", env=env)
+    )
     pytester.copy_example(
         name="src/execution_testing/cli/pytest_commands/pytest_ini_files/pytest-fill.ini"
     )
@@ -183,3 +206,67 @@ def test_steps_the_specification_refuses(
     result = fill(pytester, steps)
     result.assert_outcomes(passed=0, failed=1)
     assert message in "\n".join(result.outlines + result.errlines)
+
+
+FEE_OF_16 = ", base_fee_per_gas=16"
+"""An empty block then lowers the base fee to 14."""
+
+
+def test_a_head_sets_the_fees_of_the_block_after_it(
+    pytester: pytest.Pytester,
+) -> None:
+    """A fee cap below the base fee is enough once an empty head lowers it."""
+    late = (
+        "Submit(txs=[rich]), Expect(pending=[rich]), "
+        "AdvanceHead(timestamp=HEAD + 12), "
+        "Submit(txs=[cheap]), Expect(pending=[rich, cheap])"
+    )
+    fill(pytester, late, FEE_OF_16).assert_outcomes(passed=1, failed=0)
+
+
+def test_a_fee_cap_below_the_base_fee_is_refused_before_the_head(
+    pytester: pytest.Pytester,
+) -> None:
+    """The same transaction is not valid in the first block."""
+    early = "Submit(txs=[rich, cheap]), Expect(pending=[rich, cheap])"
+    result = fill(pytester, early, FEE_OF_16)
+    result.assert_outcomes(passed=0, failed=1)
+    assert "(15 < 16)" in "\n".join(result.outlines + result.errlines)
+
+
+def test_a_block_transaction_that_fails_is_refused(
+    pytester: pytest.Pytester,
+) -> None:
+    """A block is in a test for what it changes: it has to change it."""
+    result = fill(
+        pytester,
+        POOLED + "AdvanceHead(timestamp=HEAD + 12, txs=[reverting]), " + KEPT,
+    )
+    result.assert_outcomes(passed=0, failed=1)
+    assert "does not succeed" in "\n".join(result.outlines + result.errlines)
+
+
+def test_a_head_records_the_block_after_it(pytester: pytest.Pytester) -> None:
+    """The fixture says what a pool validates against after each head."""
+    two_heads = (
+        "Submit(txs=[rich]), Expect(pending=[rich]), "
+        "AdvanceHead(timestamp=HEAD + 40), "
+        "AdvanceHead(timestamp=HEAD + 90), Expect(pending=[rich])"
+    )
+    fill(pytester, two_heads, FEE_OF_16).assert_outcomes(passed=1, failed=0)
+    (path,) = [
+        path
+        for path in (pytester.path / "fixtures").rglob("*.json")
+        if ".meta" not in path.parts
+    ]
+    (fixture,) = json.loads(path.read_text()).values()
+    after = [
+        step["advanceHead"]["nextBlock"]
+        for step in fixture["steps"]
+        if "advanceHead" in step
+    ]
+    assert [
+        (int(b["number"], 16), int(b["timestamp"], 16)) for b in after
+    ] == [(2, 988 + 52), (3, 988 + 102)]
+    # Each empty block lowers the base fee by an eighth.
+    assert [int(b["baseFeePerGas"], 16) for b in after] == [14, 13]
