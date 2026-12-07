@@ -20,6 +20,7 @@ from execution_testing.fixtures.mempool import FixtureExpect, FixtureStep
 
 from .harness import (
     AS_EXPECTED,
+    BLOCK_ALTERED,
     BLOCK_FAILED,
     BLOCK_UNCONFIRMED,
     HEAD_DIFFERS,
@@ -150,12 +151,16 @@ def fixture_steps(
                     step.advance_head.fee_recipient,
                 )
                 record["built_from_pool"] = client.built_from_pool
-                if in_block != [
-                    client.transaction_hash(r) for r in wanted_in_block
-                ]:
-                    # The client built the block from its pool: the state
-                    # the next steps rest on is not the fixture's.
-                    seen = WRONG_BLOCK
+                if in_block != wanted_in_block:
+                    # The state the next steps rest on is not the
+                    # fixture's. A client that can only build from its
+                    # pool cannot run the step; one that was given the
+                    # block and built another did something unexplained.
+                    seen = (
+                        WRONG_BLOCK
+                        if client.built_from_pool
+                        else BLOCK_ALTERED
+                    )
                     record["steps"].append(dict(step=index, seen=seen))
                     break
                 head_at = time.monotonic()
@@ -182,7 +187,9 @@ def fixture_steps(
                         dict(step=index, seen=seen, differs=differs)
                     )
                     break
-                statuses = client.receipt_statuses(in_block)
+                statuses = client.receipt_statuses(
+                    [client.transaction_hash(raw) for raw in in_block]
+                )
                 record["block_statuses"] = statuses
                 if any(status != 1 for status in statuses):
                     # What the block was to change, it did not change, or
