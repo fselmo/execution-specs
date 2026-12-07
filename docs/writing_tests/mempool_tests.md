@@ -100,9 +100,7 @@ def test_expired_transaction_is_dropped(
 The fill refuses a test a consumer could not judge. The main rules:
 
 - An `Expect` that names an absence (`not_pending` or `at_most`) also names a `pending` control, since a consumer that watches a node cannot tell an absent transaction from a node it cannot see.
-- A transaction expected gone after a new head was expected pending before it, or was submitted after it.
 - Every new head is run as a block on the state the head before it left, and its transactions must be valid and succeed. After it, the execution specification is asked about every expectation: a transaction expected pending must still be valid in the block after the new head, and one expected gone must not be. That block is 12 seconds after the head, with the fees the head's gas gives it.
-- A limit is only judged before the first new head.
 
 What steps cannot express yet:
 
