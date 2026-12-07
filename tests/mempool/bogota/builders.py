@@ -19,6 +19,7 @@ from execution_testing import (
     Submit,
     Transaction,
 )
+from execution_testing.base_types import StorageRootType
 
 APPROVE_EXECUTION = FrameFlag.APPROVE_EXECUTION
 APPROVE_PAYMENT = FrameFlag.APPROVE_PAYMENT
@@ -62,7 +63,7 @@ def frame_tx(
     *,
     code: Bytecode | None = None,
     eoa: bool = False,
-    storage: dict[int, int] | None = None,
+    storage: StorageRootType | None = None,
     verify_gas: int = VERIFY_GAS,
     verify_state_gas: int = 0,
     before: List[Frame] | None = None,
