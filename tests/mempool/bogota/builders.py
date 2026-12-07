@@ -11,7 +11,6 @@ from execution_testing import (
     Frame,
     FrameFlag,
     FrameMode,
-    FrameSignature,
     MempoolTestFiller,
     Op,
     Submit,
@@ -44,11 +43,6 @@ def call_of(
 ) -> Bytecode:
     """Return code that calls `target` with `call` and drops the result."""
     return Op.POP(call(gas=gas, address=target))
-
-
-def signature(signer: EOA) -> FrameSignature:
-    """Return the signature entry `signer` signs the transaction with."""
-    return FrameSignature(signer=signer)
 
 
 def frame_tx(
@@ -88,7 +82,13 @@ def frame_tx(
             )
     if nonce is None:
         nonce = 0 if isinstance(sender, EOA) else 1
-    frames = list(before or [])
+    frames: List[Frame] = []
+    if isinstance(payer, EOA):
+        # Default code checks a claim of each key it stands for; the
+        # sender's own proof is added for it when no proof is given.
+        assert isinstance(sender, EOA), "a code-less payer needs one as sender"
+        frames += [Frame.proof(sender), Frame.proof(payer)]
+    frames += list(before or [])
     frames.append(
         Frame(
             mode=FrameMode.VERIFY,
@@ -117,17 +117,10 @@ def frame_tx(
         )
     )
     frames.extend(after or [])
-    signatures = None
-    if isinstance(payer, EOA):
-        # Default code reads the payer's entry at index 1, so the
-        # sender's comes first.
-        assert isinstance(sender, EOA), "a code-less payer needs one as sender"
-        signatures = [signature(sender), signature(payer)]
     return Transaction(
         sender=sender,
         nonce=nonce,
         frames=frames,
-        signatures=signatures,
         max_fee=MAX_FEE * fee_percent // 100,
         max_priority_fee_per_gas=PRIORITY_FEE * fee_percent // 100,
     )
