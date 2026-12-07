@@ -45,6 +45,7 @@ def fixture(chain_id: int = 1, **head: Any) -> MempoolFixture:
             FixtureStep(expect=FixtureExpect(pending=[bytes(32)])),
         ],
         mempool_ruleset="a-ruleset",
+        info={"fixture-format": MempoolFixture.format_name},
     )
 
 
@@ -143,6 +144,17 @@ def test_fixtures_of_both_shapes_are_collected(tmp_path: Path) -> None:
     found = plugin.mempool_fixtures(tmp_path)
     assert sorted(found) == ["single[x]", "stepped[x]"]
     assert found["single[x]"].steps is None and found["stepped[x]"].steps
+    # A second file with the same tests would run them twice under one id.
+    (tmp_path / "again.json").write_text((tmp_path / "some.json").read_text())
+    with pytest.raises(pytest.UsageError, match="two fixtures are named"):
+        plugin.mempool_fixtures(tmp_path)
+    (tmp_path / "again.json").unlink()
+    # A mempool fixture that lacks a field is refused, not left out.
+    broken = json.loads((tmp_path / "some.json").read_text())
+    del broken["t.py::test_single[x]"]["mempoolRuleset"]
+    (tmp_path / "some.json").write_text(json.dumps(broken))
+    with pytest.raises(ValueError, match="mempoolRuleset"):
+        plugin.mempool_fixtures(tmp_path)
 
 
 def test_warm_up_keeps_enough_back(group: PoolGroup) -> None:
