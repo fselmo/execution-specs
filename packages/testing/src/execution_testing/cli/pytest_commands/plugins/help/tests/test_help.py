@@ -87,3 +87,17 @@ def test_local_arguments_present_in_base_consume_help(
     result = pytester.runpytest("-c", "pytest-consume.ini", command, help_flag)
     for test_arg in CONSUME_TEST_ARGS:
         assert test_arg in "\n".join(result.stdout.lines)
+
+
+def test_local_arguments_present_in_consume_mempool_help(
+    pytester: Any,
+) -> None:
+    """The mempool consumer shows its own options and hive's, no others."""
+    pytester.copy_example(
+        name="src/execution_testing/cli/pytest_commands/pytest_ini_files/pytest-mempool.ini"
+    )
+    result = pytester.runpytest("-c", "pytest-mempool.ini", "--consume-help")
+    shown = "\n".join(result.stdout.lines)
+    for test_arg in ("--input", "--pool-report", "--hive-simulator", "--help"):
+        assert test_arg in shown
+    assert "--sim.limit" not in shown

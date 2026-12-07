@@ -139,6 +139,11 @@ def pytest_configure(config: pytest.Config) -> None:
                 "benchmark",
             ],
         )
+    elif config.getoption("show_consume_help") and (
+        config.inipath is not None
+        and config.inipath.name == "pytest-mempool.ini"
+    ):
+        show_specific_help(config, "pytest-mempool.ini", ["mempool", "hive"])
     elif config.getoption("show_consume_help"):
         show_specific_help(
             config,
