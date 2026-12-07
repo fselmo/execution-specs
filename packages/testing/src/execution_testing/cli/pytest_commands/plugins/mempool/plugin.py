@@ -71,14 +71,14 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         ),
     )
     group.addoption(
-        "--mempool-fixtures",
+        "--input",
         action="store",
         dest="mempool_fixtures",
         type=Path,
         default=None,
         help=(
             "Directory of filled `mempool_test` fixtures, replayed "
-            "against every client."
+            "against every client. Required."
         ),
     )
     group.addoption(
@@ -193,11 +193,11 @@ def mempool_fixtures(directory: Optional[Path]) -> Dict[str, MempoolFixture]:
     """
     Return the mempool fixtures under `directory`, by a short id.
 
-    No directory gives none; a directory without any is refused, since
-    it is more likely a wrong path than a wish to run nothing.
+    No directory, or one without any, is refused: it is more likely a
+    forgotten or wrong path than a wish to run nothing.
     """
     if directory is None:
-        return {}
+        raise pytest.UsageError("--input names the directory of fixtures")
     found: Dict[str, MempoolFixture] = {}
     for path in sorted(directory.rglob("*.json")):
         try:
@@ -218,7 +218,7 @@ def mempool_fixtures(directory: Optional[Path]) -> Dict[str, MempoolFixture]:
             found[short] = MempoolFixture.model_validate(raw)
     if not found:
         raise pytest.UsageError(
-            f"--mempool-fixtures {directory} holds no mempool fixture"
+            f"--input {directory} holds no mempool fixture"
         )
     return found
 
