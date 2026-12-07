@@ -7,11 +7,13 @@ it is read at an observing peer, as what the client announces to it and
 what the client returns when asked by hash.
 """
 
+import importlib
 import os
 import time
 from dataclasses import dataclass
 from typing import (
     Any,
+    Callable,
     Dict,
     List,
     Optional,
@@ -20,6 +22,7 @@ from typing import (
 )
 
 import requests
+from ethereum_types.bytes import Bytes as EthBytes
 from hive.client import Client, ClientType
 from hive.testing import HiveTest
 
@@ -29,7 +32,6 @@ from execution_testing.devp2p.gossip import (
     GossipPeer,
     ObserverBlindError,
     ObserverDeadError,
-    transaction_hash,
 )
 from execution_testing.devp2p.protocol import ForkSchedule, ProtocolError
 from execution_testing.fixtures.blockchain import (
@@ -157,6 +159,18 @@ WARM_UP_COUNT = 9
 """One of them is kept back as the canary of a fixture without steps."""
 WARM_UP_SINK = Address(0x9C01_0000_0000_0000_0000_0000_0000_0000_0000_0001)
 WARM_UP_KEY = 0x9C01 << 64
+
+
+def hash_function(fork: Fork) -> Callable[[bytes], Hash]:
+    """
+    Return the function that names a transaction of `fork` by its bytes.
+
+    It is the execution specification's own: a fork may define the hash
+    of a transaction type as something else than the hash of its bytes.
+    """
+    module = f"ethereum.forks.{fork.name().lower()}.transactions"
+    spec_hash = importlib.import_module(module).get_transaction_hash
+    return lambda raw: Hash(spec_hash(EthBytes(raw)))
 
 
 def warm_up_transactions(
@@ -297,6 +311,7 @@ class PoolClient:
         self.sender: Optional[GossipPeer] = None
         self.senders: List[GossipPeer] = []
         self.fork = fork
+        self.transaction_hash = hash_function(fork)
         self.genesis = genesis
         self.chain = GenesisChain(genesis, [])
         environment = build_hive_environment(fork, chain_id)
@@ -366,6 +381,7 @@ class PoolClient:
             remote_public_key=bytes.fromhex(enode.id),
             private_key=os.urandom(32),
             network_id=self.chain_id,
+            transaction_hash=self.transaction_hash,
             # Every fork of the network is active at genesis.
             fork_schedule=ForkSchedule(),
         )
@@ -494,7 +510,9 @@ class PoolClient:
         Record the RPC reply, the client's refusal, or why the send
         failed. A peer gets no reply.
         """
-        submission = Submission(hash=transaction_hash(raw), lane=self.lane)
+        submission = Submission(
+            hash=self.transaction_hash(raw), lane=self.lane
+        )
         started = time.monotonic()
         try:
             if self.lane == "peer":
@@ -578,7 +596,9 @@ class PoolClient:
                 f"{status.validation_error}"
             )
         self._set_head(payload.block_hash)
-        return [transaction_hash(bytes(tx)) for tx in payload.transactions]
+        return [
+            self.transaction_hash(bytes(tx)) for tx in payload.transactions
+        ]
 
     def head_values(self) -> Dict[str, Optional[int]]:
         """Return what the head says of itself that a pool validates by."""

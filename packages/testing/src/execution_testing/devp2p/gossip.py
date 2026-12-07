@@ -63,11 +63,12 @@ logger = logging.getLogger(__name__)
 
 def transaction_hash(transaction: bytes) -> Hash:
     """
-    Return the hash of a transaction in its canonical bytes.
+    Return the hash of a transaction that is the hash of its bytes.
 
-    A transaction carried with a network wrapper (blobs and proofs) has
-    another hash than its wrapped bytes; such transactions are not
-    supported here.
+    That is every transaction up to Amsterdam in its canonical bytes.
+    A transaction carried with a network wrapper (blobs and proofs),
+    and one of a type whose hash a fork defines otherwise, has another
+    hash: a `GossipPeer` is given the function to use.
     """
     return Hash(keccak256(transaction))
 
@@ -309,12 +310,15 @@ class GossipPeer(MockPeer):
         serve_bals: bool = False,
         fork_schedule: ForkSchedule = GENESIS_FORK_ONLY,
         fetch_announced: bool = True,
+        transaction_hash: Callable[[bytes], Hash] = transaction_hash,
     ) -> None:
         """
         Set up the records; the other arguments are `MockPeer`'s.
 
         With `fetch_announced` the peer requests every transaction the
         client announces, which shows whether the client serves it.
+        `transaction_hash` names a transaction by its bytes as the
+        client does: the hash of the bytes unless a fork says otherwise.
         """
         super().__init__(
             host,
@@ -327,6 +331,7 @@ class GossipPeer(MockPeer):
             fork_schedule=fork_schedule,
         )
         self.fetch_announced = fetch_announced
+        self.transaction_hash = transaction_hash
         # Built on the peer's one lock, which also guards the transcript.
         # It is taken wherever two records must change together or a
         # waiter is woken; a single read or insert of one container is
@@ -599,7 +604,9 @@ class GossipPeer(MockPeer):
     def _on_transactions(self, session: RLPxSession, payload: bytes) -> None:
         """Record the transactions of a Transactions message."""
         del session
-        hashes = [transaction_hash(tx) for tx in decode_transactions(payload)]
+        hashes = [
+            self.transaction_hash(tx) for tx in decode_transactions(payload)
+        ]
         with self._gossip:
             self._sight(hashes, announced=False)
             self.statistics.record(f"transactions: {len(hashes)} in full")
@@ -666,7 +673,9 @@ class GossipPeer(MockPeer):
                 asked = self._unanswered.pop(request_id, None)
             if asked is None:
                 for transaction in transactions:
-                    self._unasked[transaction_hash(transaction)] = transaction
+                    self._unasked[self.transaction_hash(transaction)] = (
+                        transaction
+                    )
                 self.statistics.record(
                     f"unrequested reply {request_id} "
                     f"({len(transactions)} transactions) ignored"
@@ -674,7 +683,7 @@ class GossipPeer(MockPeer):
             else:
                 served = []
                 for transaction in transactions:
-                    returned = transaction_hash(transaction)
+                    returned = self.transaction_hash(transaction)
                     if returned in asked:
                         self._served[returned] = transaction
                         served.append(transaction)
@@ -729,7 +738,7 @@ class GossipPeer(MockPeer):
         and before the write that tells the client of them.
         """
         for transaction in transactions:
-            self._offered[transaction_hash(transaction)] = transaction
+            self._offered[self.transaction_hash(transaction)] = transaction
 
     def send_transactions(self, transactions: Sequence[bytes]) -> None:
         """
@@ -763,7 +772,7 @@ class GossipPeer(MockPeer):
                 TransactionAnnouncement(
                     transaction_type=transaction_type(transaction),
                     size=len(transaction),
-                    hash=transaction_hash(transaction),
+                    hash=self.transaction_hash(transaction),
                 )
                 for transaction in transactions
             ]

@@ -6,6 +6,8 @@ from typing import Any, List, Optional, Tuple
 import pytest
 
 from execution_testing.base_types import Hash
+from execution_testing.forks import Bogota
+from execution_testing.test_types import EOA, Frame, Transaction
 
 from .. import harness, plugin
 from ..harness import (
@@ -192,3 +194,16 @@ def test_warm_up_transactions_bring_their_accounts() -> None:
     assert len(accounts) == harness.WARM_UP_COUNT + 1
     # Plain transfers: of no fork's new transaction type.
     assert all(raw[0] == 0x02 for raw in transactions)
+
+
+def test_a_transaction_is_named_as_its_fork_names_it() -> None:
+    """The hash comes from the fork's specification, also for a frame one."""
+    name = harness.hash_function(Bogota)
+    plain = Transaction(sender=EOA(key=1), to=0x10, gas_limit=21_000)
+    frame = Transaction(sender=EOA(key=1), frames=[Frame()])
+    for tx in (plain, frame):
+        signed = tx.with_signature_and_sender()
+        assert name(bytes(signed.rlp())) == signed.hash
+    with pytest.raises(ImportError):
+        no_such_fork: Any = type("Atlantis", (), {"name": lambda: "Atlantis"})
+        harness.hash_function(no_such_fork)
