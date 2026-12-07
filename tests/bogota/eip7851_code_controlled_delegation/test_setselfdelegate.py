@@ -11,6 +11,7 @@ from execution_testing import (
     Block,
     BlockchainTestFiller,
     Bytes,
+    Conditional,
     Op,
     StateTestFiller,
     Storage,
@@ -167,6 +168,51 @@ def test_reverted_frame_drops_the_pending_delegation(
             account: Account(code=ECDSA_ENABLED + wallet),
         },
     )
+
+
+BATCHING_WALLET = Conditional(
+    condition=Op.EQ(Op.CALLDATASIZE, 32),
+    if_true=Op.SSTORE(1, Op.SETSELFDELEGATE(Op.CALLDATALOAD(0))),
+    if_false=Op.MSTORE(0, Op.CALLDATALOAD(32))
+    + Op.SSTORE(
+        2,
+        Op.DELEGATECALL(gas=Op.GAS, address=Op.CALLDATALOAD(0), args_size=32),
+    ),
+)
+"""
+Delegate code that runs the instruction when called with one word, and
+otherwise delegate-calls the address in its first word with the second.
+"""
+
+
+@pytest.mark.parametrize("own_code", [True, False])
+def test_only_the_delegated_code_runs_the_instruction(
+    state_test: StateTestFiller, pre: Alloc, own_code: bool
+) -> None:
+    """
+    Redelegate from a `DELEGATECALL` into a copy of the account's own
+    delegate code; halt in other code the account runs by `DELEGATECALL`.
+    """
+    wallet = pre.deploy_contract(code=BATCHING_WALLET)
+    new_delegate = pre.deploy_contract(code=Op.STOP)
+    if own_code:
+        reached = pre.deploy_contract(code=BATCHING_WALLET)
+    else:
+        reached = pre.deploy_contract(code=PROBE)
+    account = pre.fund_eoa(delegation=wallet)
+    tx = Transaction(
+        sender=pre.fund_eoa(),
+        to=account,
+        data=word(reached) + word(new_delegate),
+        gas_limit=2_000_000,
+    )
+    if own_code:
+        after = Account(
+            code=ECDSA_DISABLED + new_delegate, storage={1: 1, 2: 1}
+        )
+    else:
+        after = Account(code=ECDSA_ENABLED + wallet, storage={2: 0})
+    state_test(pre=pre, tx=tx, post={account: after})
 
 
 def test_disabled_key_authorizes_no_delegation(

@@ -1164,9 +1164,10 @@ def setselfdelegate(evm: Evm) -> None:
     Record a deferred ECDSA-disabled delegation of the current account to
     `delegate_address`.
 
-    Halts exceptionally in a static context or when the current account's
-    raw code is not a delegation indicator. Pushes `0` and changes nothing
-    for the zero address; otherwise records
+    Halts exceptionally in a static context, when the current account's
+    raw code is not a delegation indicator, or when the frame executes
+    code other than the code the account is delegated to. Pushes `0` and
+    changes nothing for the zero address; otherwise records
     `0xef0101 || delegate_address` as pending and pushes `1`. Pending
     indicators are written when the top-level frame ends successfully.
 
@@ -1187,8 +1188,13 @@ def setselfdelegate(evm: Evm) -> None:
     current_code = get_code(
         tx_state, get_account(tx_state, evm.current_target).code_hash
     )
-    if get_delegated_code_address(current_code) is None:
+    current_delegate = get_delegated_code_address(current_code)
+    if current_delegate is None:
         raise SelfDelegateWithoutDelegation
+    # Only the code the account is delegated to redelegates it: code it
+    # runs through `DELEGATECALL` or `CALLCODE` does not.
+    if evm.code_hash != get_account(tx_state, current_delegate).code_hash:
+        raise CodeChangeInDelegatedContext
 
     # OPERATION
     if delegate_address == Address(b"\x00" * 20):
