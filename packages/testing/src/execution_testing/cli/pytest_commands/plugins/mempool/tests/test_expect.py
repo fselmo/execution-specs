@@ -207,3 +207,18 @@ def test_a_transaction_is_named_as_its_fork_names_it() -> None:
     with pytest.raises(ImportError):
         no_such_fork: Any = type("Atlantis", (), {"name": lambda: "Atlantis"})
         harness.hash_function(no_such_fork)
+
+
+def test_the_hash_is_the_specification_of_the_fork(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whatever the fork's specification returns is the name, or it fails."""
+    import ethereum.forks.bogota.transactions as bogota
+
+    monkeypatch.setattr(
+        bogota, "get_transaction_hash", lambda raw: bytes(31) + raw[:1]
+    )
+    assert harness.hash_function(Bogota)(b"\x06rest") == Hash(6)
+    monkeypatch.delattr(bogota, "get_transaction_hash")
+    with pytest.raises(AttributeError):
+        harness.hash_function(Bogota)
