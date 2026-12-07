@@ -3,8 +3,10 @@
 import os
 
 import pytest
-from execution_testing import Environment
+from execution_testing import Environment, StaticRules
 from execution_testing.specs.mempool import HEAD_BLOCK_TIME
+
+from .bogota.eip8141_frame_transactions.spec import STATIC_RULES
 
 DEFAULT_HEAD_TIMESTAMP = 988
 """The head's timestamp unless `MEMPOOL_HEAD_TIMESTAMP` gives another."""
@@ -14,6 +16,12 @@ DEFAULT_HEAD_TIMESTAMP = 988
 def mempool_ruleset() -> str:
     """Return the admission rule set the mempool tests assume."""
     return "public-mempool-v1"
+
+
+@pytest.fixture
+def mempool_static_rules() -> StaticRules:
+    """Return the rules of that rule set a transaction's fields decide."""
+    return STATIC_RULES
 
 
 @pytest.fixture

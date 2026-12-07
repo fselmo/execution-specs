@@ -2,10 +2,18 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import List
 
-from tests.bogota.eip8141_frame_transactions.spec import ref_spec_8141
+from execution_testing import (
+    FrameFlag,
+    FrameMode,
+    StaticRules,
+    Transaction,
+)
 
-__all__ = ["MempoolRule", "MempoolSpec", "ref_spec_8141"]
+from tests.bogota.eip8141_frame_transactions.spec import Spec, ref_spec_8141
+
+__all__ = ["STATIC_RULES", "MempoolRule", "MempoolSpec", "ref_spec_8141"]
 
 
 @dataclass(frozen=True)
@@ -74,3 +82,73 @@ class MempoolRule(StrEnum):
 
     REVALIDATION = "FRAME_TRANSACTION_REVALIDATION"
     """A transaction a new head invalidates is evicted."""
+
+
+def static_violations(tx: Transaction) -> List[MempoolRule]:
+    """
+    Return the rules `tx` breaks that its frames alone decide: the
+    "Structural Rules" 1, 2, 5, 6 and 8 of the EIP.
+
+    Which frame sets the payer depends on execution, but a recognized
+    prefix has one layout: any `proof` frames, an optional
+    `expiry_verify`, an optional `deploy`, then `self_verify` or
+    `only_verify` and `pay`. Flags are compared whole, so a frame of an
+    atomic batch has no role. That a frame approving execution targets
+    the sender is not checked: such a transaction is invalid otherwise.
+    """
+    frames = list(tx.frames or [])
+    if not frames:
+        return []
+
+    def has(index: int, mode: FrameMode, flags: int) -> bool:
+        return (
+            index < len(frames)
+            and frames[index].mode == mode
+            and frames[index].flags == flags
+        )
+
+    end = 0
+    while end < len(frames) and frames[end].mode == FrameMode.PROOF:
+        end += 1
+    if has(end, FrameMode.VERIFY, 0) and (
+        frames[end].target == Spec.EXPIRY_VERIFIER
+    ):
+        end += 1
+    if has(end, FrameMode.DEFAULT, 0):
+        end += 1
+    approve_both = FrameFlag.APPROVE_EXECUTION | FrameFlag.APPROVE_PAYMENT
+    if has(end, FrameMode.VERIFY, approve_both):
+        end += 1
+    elif has(end, FrameMode.VERIFY, FrameFlag.APPROVE_EXECUTION) and has(
+        end + 1, FrameMode.VERIFY, FrameFlag.APPROVE_PAYMENT
+    ):
+        end += 2
+    else:
+        return [MempoolRule.PREFIX_SHAPE]
+
+    broken = []
+    if sum(int(f.gas_limit) for f in frames[:end]) > (
+        MempoolSpec.MAX_VERIFY_GAS
+    ):
+        broken.append(MempoolRule.VERIFY_GAS)
+    if sum(int(f.state_gas_limit) for f in frames[:end]) > (
+        MempoolSpec.MAX_VERIFY_STATE_GAS
+    ):
+        broken.append(MempoolRule.VERIFY_STATE_GAS)
+    if any(f.mode == FrameMode.VERIFY for f in frames[end:]):
+        broken.append(MempoolRule.VERIFY_AFTER_PREFIX)
+    return broken
+
+
+STATIC_RULES = StaticRules(
+    decided=frozenset(
+        {
+            MempoolRule.PREFIX_SHAPE,
+            MempoolRule.VERIFY_GAS,
+            MempoolRule.VERIFY_STATE_GAS,
+            MempoolRule.VERIFY_AFTER_PREFIX,
+        }
+    ),
+    broken=static_violations,
+)
+"""The rules of `public-mempool-v1` a transaction's fields decide."""
