@@ -110,7 +110,8 @@ TWIN_UNSEEN = "accepted a transaction expected pending, never showed it"
 BOTH_SILENT = "never showed a transaction expected pending"
 POOL_EMPTIED = "dropped a transaction expected to stay pending"
 UNREADABLE = "a submission never arrived, or the observer got no answer"
-WRONG_BLOCK = "did not build the block a step asked for"
+WRONG_BLOCK = "built a step's block from its pool, and not as asked"
+BLOCK_ALTERED = "given a step's block, built another"
 BLOCK_FAILED = "a transaction of a step's block did not succeed"
 BLOCK_UNCONFIRMED = "no receipt status for a transaction of a step's block"
 HEAD_DIFFERS = "the new head is not the block the fixture was filled with"
@@ -128,6 +129,7 @@ OUTCOME_OF = {
     BLOCK_FAILED: INCONCLUSIVE,
     BLOCK_UNCONFIRMED: INCONCLUSIVE,
     HEAD_DIFFERS: INCONCLUSIVE,
+    BLOCK_ALTERED: INCONCLUSIVE,
     WRONG_BLOCK: UNSUPPORTED,
 }
 """The outcome of a test, by what was seen at the step that ended it."""
@@ -552,10 +554,10 @@ class PoolClient:
         timestamp: int,
         transactions: Optional[Sequence[Bytes]] = None,
         fee_recipient: Optional[Address] = None,
-    ) -> List[Hash]:
+    ) -> List[Bytes]:
         """
         Have the client build a block stamped `timestamp` and make it
-        the head; return the hashes of the block's transactions.
+        the head; return the block's transactions.
 
         The block is built from the pool through the Engine API, or
         from exactly `transactions` through `testing_buildBlockV1` when
@@ -608,9 +610,7 @@ class PoolClient:
                 f"{status.validation_error}"
             )
         self._set_head(payload.block_hash)
-        return [
-            self.transaction_hash(bytes(tx)) for tx in payload.transactions
-        ]
+        return [Bytes(tx) for tx in payload.transactions]
 
     def head_values(self) -> Dict[str, Optional[int]]:
         """Return what the head says of itself that a pool validates by."""
