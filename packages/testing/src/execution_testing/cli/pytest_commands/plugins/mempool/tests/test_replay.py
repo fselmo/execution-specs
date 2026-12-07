@@ -91,6 +91,7 @@ class ScriptedClient:
         self.blank: int = 0
         self.blank_after_head: int = script.get("blank", 0)
         self.wrong_block: bool = script.get("wrong_block", False)
+        self.given_the_block: bool = script.get("given_the_block", False)
         self.block_status: Optional[int] = script.get("block_status", 1)
         self.statuses: Optional[List[Optional[int]]] = script.get("statuses")
         self.dead: bool = script.get("dead", False)
@@ -131,7 +132,7 @@ class ScriptedClient:
         timestamp: int,
         transactions: Sequence[Bytes],
         fee_recipient: Address,
-    ) -> List[Hash]:
+    ) -> List[Bytes]:
         """Evict what the script says the new head invalidates."""
         self.advanced.append((timestamp, list(transactions)))
         self.fee_recipients.append(fee_recipient)
@@ -140,9 +141,9 @@ class ScriptedClient:
         self.lag = self.lag_after_head
         self.blank = self.blank_after_head
         if self.wrong_block:
-            self.built_from_pool = True
-            return [transaction_hash(A)]
-        return [transaction_hash(raw) for raw in transactions]
+            self.built_from_pool = not self.given_the_block
+            return [A]
+        return list(transactions)
 
     def head_values(self) -> Dict[str, Optional[int]]:
         """Return the head the fixtures here are filled with, or scripted."""
@@ -316,6 +317,14 @@ def replay(
             dict(evict=[A], wrong_block=True),
             harness.WRONG_BLOCK,
             "skip",
+        ),
+        # A block that differs though the client was handed it is no
+        # missing capability: it fails.
+        (
+            HEAD_MOVES,
+            dict(evict=[A], wrong_block=True, given_the_block=True),
+            harness.BLOCK_ALTERED,
+            "fail",
         ),
         (HEAD_MOVES, dict(refuse=[A]), harness.NOT_ADMITTED, "fail"),
         (HEAD_MOVES, dict(lose=[B]), harness.UNREADABLE, "fail"),
@@ -655,6 +664,7 @@ def test_every_sight_has_the_outcome_the_docs_give_it() -> None:
         harness.BLOCK_FAILED: "INCONCLUSIVE",
         harness.BLOCK_UNCONFIRMED: "INCONCLUSIVE",
         harness.HEAD_DIFFERS: "INCONCLUSIVE",
+        harness.BLOCK_ALTERED: "INCONCLUSIVE",
         harness.WRONG_BLOCK: "UNSUPPORTED",
     }
     assert set(harness.FAILING) == {
