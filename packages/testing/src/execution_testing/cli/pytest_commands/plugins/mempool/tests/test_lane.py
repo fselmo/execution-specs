@@ -6,14 +6,21 @@ from typing import Any, List, Optional
 
 import pytest
 
-from execution_testing.base_types import Bytes
-from execution_testing.devp2p.gossip import transaction_hash
+from execution_testing.base_types import Bytes, Hash
 
 from .. import harness
 from ..harness import LANES, SENT_AS_PEER, PoolClient
 from ..plugin import PoolReport
 
 RAW = Bytes(b"\x06" + bytes(40))
+
+
+def transaction_hash(raw: bytes) -> Hash:
+    """
+    Name a transaction as a fork may: not by the hash of its bytes, so a
+    path that still hashes the bytes names another transaction.
+    """
+    return Hash(Bytes(b"fork" + bytes(raw)).keccak256())
 
 
 class FakeSender:
@@ -306,3 +313,29 @@ def test_what_a_client_did_not_take_is_counted_by_its_answer(
     assert "nonce too low" in refused and counts[refused] == 2
     (never,) = [why for why in counts if why.startswith("never arrived: ")]
     assert "reset" in never
+
+
+def test_the_observer_is_told_how_the_fork_names_transactions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The peer a client dials is given the client's hash function."""
+    given: dict[str, Any] = {}
+
+    class DialedError(Exception):
+        """Raised in place of dialing."""
+
+    def record(**arguments: Any) -> None:
+        given.update(arguments)
+        raise DialedError
+
+    monkeypatch.setattr(harness, "GossipPeer", record)
+    client = lane_client("rpc")
+    del client._dial
+    client.chain_id = 1
+    client.client = SimpleNamespace(
+        enode=lambda: SimpleNamespace(port=30303, id="00" * 64),
+        ip="127.0.0.1",
+    )
+    with pytest.raises(DialedError):
+        client._dial()
+    assert given["transaction_hash"] is transaction_hash

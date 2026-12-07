@@ -201,6 +201,17 @@ def fixture_steps(
                 h for limit in expect.limits for h in limit.transactions
             ]
             absent = [*expect.not_pending, *bounded]
+            strangers = [
+                h for h in [*absent, *expect.pending] if h not in sides
+            ]
+            if strangers:
+                inconclusive(
+                    pool_report,
+                    record,
+                    f"step {index}: names {len(strangers)} transaction(s) "
+                    "by a hash no submission has; the fixture and this "
+                    "consumer may hash a transaction differently",
+                )
             try:
                 for wanted in expect.pending:
                     if wanted not in held_before:
