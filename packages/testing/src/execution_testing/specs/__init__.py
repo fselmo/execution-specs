@@ -15,8 +15,6 @@ from .blockchain import (
     BlockchainTestSpec,
     Header,
 )
-from .reorg import ReorgBlock, ReorgTest, ReorgTestFiller, ReorgTestSpec
-from .mempool import MempoolTest, MempoolTestFiller, MempoolTestSpec
 from .mempool import (
     AdvanceHead,
     Expect,
@@ -25,6 +23,7 @@ from .mempool import (
     MempoolTestSpec,
     Submit,
 )
+from .reorg import ReorgBlock, ReorgTest, ReorgTestFiller, ReorgTestSpec
 from .state import StateTest, StateTestFiller, StateTestSpec
 from .transaction import (
     TransactionTest,
