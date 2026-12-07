@@ -5274,54 +5274,42 @@ class Opcodes(Opcode, Enum):
     Source: [evm.codes/#A4](https://www.evm.codes/#A4)
     """
 
-    SETCODEFROM = Opcode(
+    SETSELFDELEGATE = Opcode(
         0xA7,
         popped_stack_items=1,
         pushed_stack_items=1,
-        kwargs=["source"],
-        metadata={
-            "address_warm": False,
-            "source_valid": False,
-            "code_changed": False,
-        },
+        kwargs=["delegate_address"],
     )
     """
-    SETCODEFROM(source) = success
+    SETSELFDELEGATE(delegate_address) = success
     ----
 
     Description
     ----
-    Set the current account's code hash to the code hash of an existing
-    deployed contract
+    Set the current account's delegation to `delegate_address` with the
+    ECDSA-disabled prefix `0xef0101`, written when the top-level frame ends
 
     Inputs
     ----
-    - source: 20-byte address of the account whose code hash is adopted
+    - delegate_address: 20-byte address the account delegates to
 
     Outputs
     ----
-    - success: 1 if source is a valid source account, 0 otherwise
+    - success: 0 for the zero address, 1 otherwise
 
     Fork
     ----
-    Bogota
+    Bogota (trial branch; the opcode number is not assigned by the EIP)
 
     Gas
     ----
-    - static_gas = 0
-    - dynamic_gas = SOURCE_ACCOUNT_ACCESS_COST + WARM_ACCESS, plus
-      WARM_ACCESS if source is valid, plus ACCOUNT_WRITE if the code hash
-      changes
+    - static_gas = 9500
 
-    Metadata
-    ----
-    - address_warm: whether source is already warm (default: False)
-    - source_valid: whether source is a valid source account (default: False)
-    - code_changed: whether the current account's code hash changes
-      (default: False)
-
-    Source: [EIP-8298](https://eips.ethereum.org/EIPS/eip-8298)
+    Source: [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851)
     """
+
+    # Same byte: modules written for EIP-8298 still import on this branch.
+    SETCODEFROM = SETSELFDELEGATE
 
     DUPN = Opcode(
         0xE6,

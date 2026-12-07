@@ -115,6 +115,15 @@ class CodeChangeInDelegatedContext(ExceptionalHalt):
     pass
 
 
+class SelfDelegateWithoutDelegation(ExceptionalHalt):
+    """
+    Raised when `SETSELFDELEGATE` executes for an account whose code is not
+    a delegation indicator (EIP-7851).
+    """
+
+    pass
+
+
 class CodeAdoptionWithReturnData(ExceptionalHalt):
     """
     Raised when contract creation finishes with both a pending `SETCODEFROM`

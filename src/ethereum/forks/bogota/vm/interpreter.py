@@ -38,6 +38,7 @@ from ..state_tracker import (
     TransactionState,
     account_deployable,
     commit_all_pending_code_hashes,
+    commit_all_pending_delegations,
     commit_pending_code_hash,
     copy_tx_state,
     destroy_storage,
@@ -332,6 +333,7 @@ def process_top_level(
         logs: Tuple[Log, ...] = ()
     else:
         commit_all_pending_code_hashes(tx_env.state)
+        commit_all_pending_delegations(tx_env.state)
         logs = evm.logs
 
     tx_end = TransactionEnd(

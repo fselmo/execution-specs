@@ -21,7 +21,10 @@ from ethereum.utils.byte import left_pad_zero_bytes
 
 from ...state_tracker import get_account, get_code
 from ...vm import Evm
-from ...vm.eoa_delegation import is_valid_delegation
+from ...vm.eoa_delegation import (
+    is_ecdsa_disabled_delegation,
+    is_valid_delegation,
+)
 from ...vm.gas import GasCosts, charge_gas
 from ...vm.memory import buffer_read
 
@@ -81,6 +84,8 @@ def ecrecover(evm: Evm) -> None:
 
     # OPERATION
     if code and not is_valid_delegation(code):
+        return
+    if is_ecdsa_disabled_delegation(code):
         return
 
     evm.output = left_pad_zero_bytes(address, 32)

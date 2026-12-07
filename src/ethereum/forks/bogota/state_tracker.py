@@ -101,6 +101,8 @@ class TransactionState:
     accounts_with_adopted_code: Set[Address] = field(default_factory=set)
     # Deferred EIP-8298 SETCODEFROM hashes pending top-level/create commit.
     pending_code_hashes: Dict[Address, Hash32] = field(default_factory=dict)
+    # Deferred EIP-7851 SETSELFDELEGATE indicators pending top-level commit.
+    pending_delegations: Dict[Address, Bytes] = field(default_factory=dict)
     storage_clears: Set[Address] = field(default_factory=set)
     transient_storage: Dict[Tuple[Address, Bytes32], U256] = field(
         default_factory=dict
@@ -760,6 +762,25 @@ def commit_pending_code_hash(
     adopt_code(tx_state, address, pending)
 
 
+def set_pending_delegation(
+    tx_state: TransactionState, address: Address, indicator: Bytes
+) -> None:
+    """Record a deferred `SETSELFDELEGATE` indicator for `address`."""
+    tx_state.pending_delegations[address] = indicator
+
+
+def commit_all_pending_delegations(tx_state: TransactionState) -> None:
+    """
+    Write and clear every pending `SETSELFDELEGATE` indicator in `tx_state`.
+
+    Called when a top-level frame ends successfully (the frame of a regular
+    transaction or each frame of an EIP-8141 frame transaction).
+    """
+    for address, indicator in list(tx_state.pending_delegations.items()):
+        set_code(tx_state, address, indicator)
+    tx_state.pending_delegations.clear()
+
+
 def commit_all_pending_code_hashes(tx_state: TransactionState) -> None:
     """
     Write and clear every pending `SETCODEFROM` code hash in `tx_state`.
@@ -807,6 +828,7 @@ def copy_tx_state(tx_state: TransactionState) -> TransactionState:
         created_accounts=tx_state.created_accounts,
         accounts_with_adopted_code=set(tx_state.accounts_with_adopted_code),
         pending_code_hashes=dict(tx_state.pending_code_hashes),
+        pending_delegations=dict(tx_state.pending_delegations),
         storage_clears=set(tx_state.storage_clears),
         transient_storage=dict(tx_state.transient_storage),
         storage_reads=tx_state.storage_reads,
@@ -835,6 +857,7 @@ def restore_tx_state(
     tx_state.transient_storage = snapshot.transient_storage
     tx_state.accounts_with_adopted_code = snapshot.accounts_with_adopted_code
     tx_state.pending_code_hashes = snapshot.pending_code_hashes
+    tx_state.pending_delegations = snapshot.pending_delegations
 
 
 # -- Lifecycle --------------------------------------------------------------
@@ -891,6 +914,7 @@ def incorporate_tx_into_block(
     tx_state.created_accounts.clear()
     tx_state.accounts_with_adopted_code.clear()
     tx_state.pending_code_hashes.clear()
+    tx_state.pending_delegations.clear()
     tx_state.storage_clears.clear()
     tx_state.transient_storage.clear()
     tx_state.storage_reads = set()

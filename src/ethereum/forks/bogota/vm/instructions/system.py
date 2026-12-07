@@ -32,6 +32,7 @@ from ...state_tracker import (
     is_account_alive,
     move_ether,
     set_pending_code_hash,
+    set_pending_delegation,
 )
 from ...system_contracts import SYSTEM_CONTRACTS
 from ...utils.address import (
@@ -40,6 +41,7 @@ from ...utils.address import (
     to_address_masked,
 )
 from ...vm.eoa_delegation import (
+    ECDSA_DISABLED_DELEGATION_MARKER,
     calculate_delegation_cost,
     get_delegated_code_address,
 )
@@ -56,6 +58,7 @@ from ..exceptions import (
     InvalidInPureContext,
     OutOfGasError,
     Revert,
+    SelfDelegateWithoutDelegation,
     WriteInStaticContext,
 )
 from ..gas import (
@@ -1154,3 +1157,49 @@ def revert(evm: Evm) -> None:
 
     # PROGRAM COUNTER
     # no-op
+
+
+def setselfdelegate(evm: Evm) -> None:
+    """
+    Record a deferred ECDSA-disabled delegation of the current account to
+    `delegate_address`.
+
+    Halts exceptionally in a static context or when the current account's
+    raw code is not a delegation indicator. Pushes `0` and changes nothing
+    for the zero address; otherwise records
+    `0xef0101 || delegate_address` as pending and pushes `1`. Pending
+    indicators are written when the top-level frame ends successfully.
+
+    See [EIP-7851].
+
+    [EIP-7851]: https://eips.ethereum.org/EIPS/eip-7851
+    """
+    if evm.is_static:
+        raise WriteInStaticContext
+
+    # STACK
+    delegate_address = to_address_masked(pop(evm.stack))
+
+    # GAS
+    charge_gas(evm, GasCosts.OPCODE_SETSELFDELEGATE)
+
+    tx_state = evm.tx_env.state
+    current_code = get_code(
+        tx_state, get_account(tx_state, evm.current_target).code_hash
+    )
+    if get_delegated_code_address(current_code) is None:
+        raise SelfDelegateWithoutDelegation
+
+    # OPERATION
+    if delegate_address == Address(b"\x00" * 20):
+        push(evm.stack, U256(0))
+    else:
+        set_pending_delegation(
+            tx_state,
+            evm.current_target,
+            ECDSA_DISABLED_DELEGATION_MARKER + delegate_address,
+        )
+        push(evm.stack, U256(1))
+
+    # PROGRAM COUNTER
+    evm.pc += Uint(1)
