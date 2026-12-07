@@ -8,12 +8,12 @@ not tell. It is skipped only when the client cannot perform a step.
 """
 
 import time
-from typing import Any, Dict, List, NoReturn, Optional, Sequence, Set
+from typing import Any, Callable, Dict, List, NoReturn, Optional, Sequence, Set
 
 import pytest
 
 from execution_testing.base_types import Bytes, Hash
-from execution_testing.devp2p.gossip import GossipPeer, transaction_hash
+from execution_testing.devp2p.gossip import GossipPeer
 from execution_testing.devp2p.protocol import ProtocolError
 from execution_testing.fixtures import MempoolFixture
 from execution_testing.fixtures.mempool import FixtureExpect, FixtureStep
@@ -42,7 +42,7 @@ def served_by_hash(observer: GossipPeer, hashes: Sequence[Hash]) -> Set[Hash]:
     reply = observer.fetch(hashes, TWIN_TIMEOUT)
     if reply is None:
         raise ProtocolError("no reply to the request by hash")
-    return {transaction_hash(raw) for raw in reply}
+    return {observer.transaction_hash(raw) for raw in reply}
 
 
 def rechecking(
@@ -60,7 +60,11 @@ def rechecking(
     )
 
 
-def steps_of(fixture: MempoolFixture, canary: Bytes) -> List[FixtureStep]:
+def steps_of(
+    fixture: MempoolFixture,
+    canary: Bytes,
+    transaction_hash: Callable[[bytes], Hash],
+) -> List[FixtureStep]:
     """
     Return the steps of a fixture, also of one that has a single
     transaction and whether it is broadcast.
@@ -131,7 +135,8 @@ def fixture_steps(
         # What the fill ran the next head as: the block after the last.
         filled_as = fixture.next_block
         seen = AS_EXPECTED
-        for index, step in enumerate(steps_of(fixture, client.canary)):
+        steps = steps_of(fixture, client.canary, client.transaction_hash)
+        for index, step in enumerate(steps):
             if step.submit is not None:
                 for raw in step.submit:
                     side = Side(client.submit(raw))
@@ -145,7 +150,9 @@ def fixture_steps(
                     step.advance_head.fee_recipient,
                 )
                 record["built_from_pool"] = client.built_from_pool
-                if in_block != [transaction_hash(r) for r in wanted_in_block]:
+                if in_block != [
+                    client.transaction_hash(r) for r in wanted_in_block
+                ]:
                     # The client built the block from its pool: the state
                     # the next steps rest on is not the fixture's.
                     seen = WRONG_BLOCK
