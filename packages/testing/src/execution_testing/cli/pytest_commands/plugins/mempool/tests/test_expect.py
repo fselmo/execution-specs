@@ -6,7 +6,7 @@ from typing import Any, List, Optional, Tuple
 import pytest
 
 from execution_testing.base_types import Hash
-from execution_testing.forks import Bogota
+from execution_testing.forks import Bogota, get_forks
 from execution_testing.test_types import EOA, Frame, Transaction
 
 from .. import harness, plugin
@@ -204,9 +204,22 @@ def test_a_transaction_is_named_as_its_fork_names_it() -> None:
     for tx in (plain, frame):
         signed = tx.with_signature_and_sender()
         assert name(bytes(signed.rlp())) == signed.hash
-    with pytest.raises(ImportError):
-        no_such_fork: Any = type("Atlantis", (), {"name": lambda: "Atlantis"})
-        harness.hash_function(no_such_fork)
+
+
+def test_every_fork_with_a_specification_names_transactions() -> None:
+    """
+    The specification is found for a fork whose name has several words
+    and for one that runs as the fork it is built on, and a fork without
+    one is refused by name.
+    """
+    without = set()
+    for fork in get_forks():
+        try:
+            harness.hash_function(fork)
+        except LookupError as error:
+            assert fork.name() in str(error)
+            without.add(fork.name())
+    assert without == {"DAOFork", "ConstantinopleFix"}
 
 
 def test_the_hash_is_the_specification_of_the_fork(
