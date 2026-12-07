@@ -606,3 +606,50 @@ def test_every_sight_has_the_outcome_the_docs_give_it() -> None:
         "MISSING-PENDING",
         "INCONCLUSIVE",
     }
+
+
+UNNAMED_BEFORE = [
+    FixtureStep(submit=[A, B, C]),
+    expect(pending=[C]),
+    FixtureStep(
+        advance_head=FixtureAdvanceHead(
+            timestamp=100, fee_recipient=FEES, next_block=NEXT
+        )
+    ),
+    expect(pending=[C], not_pending=[A], limit=0, of=[B]),
+]
+"""A and B are first named after the head: announced before it, as all are."""
+
+
+@pytest.mark.parametrize(
+    "script,seen,end",
+    [
+        (dict(evict=[A, B]), harness.AS_EXPECTED, "pass"),
+        (dict(evict=[B]), harness.SERVED_FORBIDDEN, "fail"),
+        (dict(evict=[A]), harness.OVER_LIMIT, "fail"),
+        # Never taken, they are absent after the head as before it.
+        (dict(refuse=[A, B]), harness.AS_EXPECTED, "pass"),
+        (dict(evict=[A, B, C]), harness.POOL_EMPTIED, "fail"),
+        (dict(evict=[A, B], refuse=[C]), harness.NOT_ADMITTED, "fail"),
+    ],
+)
+def test_after_a_head_only_what_is_served_counts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    script: Dict[str, Any],
+    seen: str,
+    end: str,
+) -> None:
+    """An announcement made before a head says nothing after it."""
+    played = replay(tmp_path, monkeypatch, UNNAMED_BEFORE, **script)
+    assert (seen_in(played.row), played.end) == (seen, end)
+
+
+def test_a_row_counts_the_whole_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each step says how many of all the submissions the client holds."""
+    played = replay(tmp_path, monkeypatch, UNNAMED_BEFORE, evict=[A, B])
+    before, after = played.row["steps"]
+    assert (before["pool"], before["submitted"]) == (3, 3)
+    assert (after["pool"], after["submitted"]) == (1, 3)

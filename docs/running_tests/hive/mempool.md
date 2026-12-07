@@ -36,7 +36,7 @@ Options:
 
 ## Reading the report
 
-`report/table.md` has one row per fixture and one column per client, under a few lines that say how the run was made. `report/results.jsonl` has the detail of every row: what each `expect` step saw, every submission the client refused or never received (`not_taken`), the receipt status of a block's transactions, and `settled_after`, the seconds from a new head until the pool agreed with it. Before each fixture the client is warmed up with a few plain transfers of the consumer's own, which stay in its pool; `results.jsonl` has a `warm_up_N` row for each.
+`report/table.md` has one row per fixture and one column per client, under a few lines that say how the run was made. `report/results.jsonl` has the detail of every row: what each `expect` step saw, how many of all the fixture's submissions the client returned by hash at that step (`pool` of `submitted`), every submission the client refused or never received (`not_taken`), the receipt status of a block's transactions, and `settled_after`, the seconds from a new head until the pool agreed with it. Before each fixture the client is warmed up with a few plain transfers of the consumer's own, which stay in its pool; `results.jsonl` has a `warm_up_N` row for each.
 
 A row has one of five outcomes, followed by what was seen when it is not the first:
 

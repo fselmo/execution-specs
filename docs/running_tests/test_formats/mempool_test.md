@@ -52,7 +52,7 @@ A test of a rule that depends on other pooled transactions, or on a head that mo
     - If a transaction in `notPending` is executable (pending), fail the test.
     - If more than `maxPending` of the transactions of an entry in `limits` are executable (pending), fail the test.
 
-A consumer that watches a running node instead reads "executable" as: the node announced the transaction to a peer and returns it when asked by hash. For such a consumer an absence is evidence only beside a presence, which is why every `expect` step that names a `notPending` transaction or a limit also names a `pending` one. A transaction that is `notPending` after a new head was either submitted after that head or named `pending` in an earlier step, so its earlier announcement is known to be old. A limit appears only before the first `advanceHead`.
+A consumer that watches a running node instead reads "executable" as: the node announced the transaction to a peer and returns it when asked by hash. For such a consumer an absence is evidence only beside a presence, which is why every `expect` step that names a `notPending` transaction or a limit also names a `pending` one. After an `advanceHead`, such a consumer judges a transaction submitted before it only by whether the node still returns it by hash: what the node announced before that head says nothing of what it holds after it.
 
 ## Structures
 
