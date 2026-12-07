@@ -273,14 +273,6 @@ def test_shapes_the_fill_refuses(spec: Any) -> None:
         ),
         (
             lambda: [
-                Submit(txs=[a, b]),
-                AdvanceHead(timestamp=HEAD + 12),
-                Expect(pending=[b], not_pending=[a]),
-            ],
-            "expected pending before it",
-        ),
-        (
-            lambda: [
                 Submit(txs=[a]),
                 AdvanceHead(timestamp=HEAD),
                 Expect(pending=[a]),
@@ -381,24 +373,29 @@ def test_a_fixture_step_is_one_action() -> None:
         FixtureExpect()
 
 
-def test_a_limit_is_judged_before_any_head(spec: Any) -> None:
-    """After a head, a limit cannot tell an old announcement from a new."""
-    del spec
+def test_an_absence_after_a_head_needs_no_earlier_sight(spec: Any) -> None:
+    """
+    After a head a consumer judges by what the client returns by hash,
+    so a transaction never named before, and a limit, can be named then.
+    """
     a, b, c = transaction(1), transaction(2), transaction(3)
-    with pytest.raises(AssertionError, match="before any new head"):
-        filled(
-            [
-                Submit(txs=[a, b, c]),
-                Expect(pending=[a, b, c]),
-                AdvanceHead(timestamp=HEAD + 12),
-                Expect(pending=[c], at_most=[(1, [a, b])]),
-            ]
-        )
+    steps = [
+        Submit(txs=[a, b, c]),
+        Expect(pending=[c]),
+        AdvanceHead(timestamp=HEAD + 12),
+        Expect(pending=[c], not_pending=[a], at_most=[(0, [b])]),
+    ]
+    # The specification still has to agree that `a` is gone by then.
+    with pytest.raises(AssertionError, match="still valid after the new head"):
+        filled(steps)
+    spec.invalid = {spec.after[-1][1]}
+    last = filled(steps)[-1].expect
+    assert last is not None and len(last.limits) == 1
 
 
 def test_a_submission_after_a_head_is_judged_after_it(spec: Any) -> None:
     """It meets the blocks so far and the time of the last head."""
-    a, b, c, d = (transaction(key) for key in (1, 2, 3, 4))
+    a, b, c = (transaction(key) for key in (1, 2, 3))
     late = [
         Submit(txs=[a]),
         Expect(pending=[a]),
@@ -410,16 +407,6 @@ def test_a_submission_after_a_head_is_judged_after_it(spec: Any) -> None:
     ha, hc = hash_of(steps, 0, 0), hash_of(steps, 4, 0)
     assert spec.alone == [ha, hc]
     assert spec.checked == [(0, ha, HEAD + 12), (2, hc, HEAD + 112)]
-    # Submitted after the first of two heads, gone after the second.
-    between = [
-        Submit(txs=[a]),
-        Expect(pending=[a]),
-        AdvanceHead(timestamp=HEAD + 12),
-        Submit(txs=[d]),
-        AdvanceHead(timestamp=HEAD + 24),
-    ]
-    with pytest.raises(AssertionError, match="expected pending before it"):
-        filled([*between, Expect(pending=[a], not_pending=[d])])
     spec.invalid = {hc}
     with pytest.raises(AssertionError, match="disagrees about its error"):
         filled([*late, Expect(pending=[a])])

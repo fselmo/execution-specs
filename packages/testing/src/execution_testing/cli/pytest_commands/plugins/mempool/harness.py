@@ -240,8 +240,9 @@ def expect_outcome(
 
     A side expected pending shows the observer could see; one expected
     absent, or bounded by a limit, must not be held. `held_before` are
-    transactions an earlier step saw pending: their old announcements
-    say nothing now, so only what is served by hash counts for them.
+    transactions an earlier step saw pending, and every transaction
+    submitted before the last new head: their old announcements say
+    nothing now, so only what is served by hash counts for them.
     """
     sides = [
         *pending,
@@ -267,9 +268,11 @@ def expect_outcome(
         if side.served is None:
             return UNREADABLE
         if side.submission.hash in held_before:
-            if not side.served:
-                return POOL_EMPTIED
-            continue
+            if side.served:
+                continue
+            if side.submission.error is not None:
+                return NOT_ADMITTED
+            return POOL_EMPTIED
         if side.served and side.announced:
             continue
         answer = side.submission
