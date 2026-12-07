@@ -45,8 +45,8 @@ A row has one of five outcomes, followed by what was seen when it is not the fir
 | `AS-EXPECTED` | passes | The client held what every `expect` step says. |
 | `HELD-FORBIDDEN` | fails | The client announced or returned by hash a transaction expected not pending, or holds more of a group than its limit. |
 | `MISSING-PENDING` | fails | The client does not hold a transaction expected pending: it refused it, accepted it and never showed it, or dropped it. |
-| `INCONCLUSIVE` | fails | The run could not tell: a submission never arrived, the peer connection failed, a transaction of an `advanceHead` block did not succeed or has no receipt status, or the new head is not the block the fixture was filled with. |
-| `UNSUPPORTED` | skipped | The client did not build the block an `advanceHead` step asked for, as a client without `testing_buildBlockV1` cannot. |
+| `INCONCLUSIVE` | fails | The run could not tell: a submission never arrived, the peer connection failed, a transaction of an `advanceHead` block did not succeed or has no receipt status, the new head is not the block the fixture was filled with, or the client was given an `advanceHead` block and built another. |
+| `UNSUPPORTED` | skipped | The client built an `advanceHead` block from its own pool, as a client without `testing_buildBlockV1` must. |
 
 `MISSING-PENDING` fails although no rule obliges a client to take a transaction: the fixture expects it, and a client that takes nothing would otherwise pass for one that was never tested. The client's answer is in `results.jsonl`. Hive records a skipped test as failed, so read the table, not Hive's pass count.
 
