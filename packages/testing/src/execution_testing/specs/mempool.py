@@ -1,10 +1,13 @@
 """Ethereum mempool admission test spec definition and filler."""
 
+from collections import Counter
+from dataclasses import dataclass
 from pprint import pprint
 from typing import (
     Any,
     Callable,
     ClassVar,
+    Collection,
     Dict,
     Generator,
     List,
@@ -14,7 +17,13 @@ from typing import (
     Type,
 )
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    model_validator,
+)
 
 from execution_testing.client_clis import LazyAlloc, TransitionTool
 from execution_testing.exceptions.exceptions.base import to_pipe_str
@@ -77,6 +86,24 @@ class Expect(_Step):
     at_most: List[tuple[int, List[Transaction]]] = Field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class StaticRules:
+    """
+    The admission rules of a rule set that a transaction's fields decide,
+    with no state and no execution.
+    """
+
+    decided: frozenset[str]
+    """IDs of the rules `broken` decides."""
+    broken: Callable[[Transaction], Collection[str]]
+    """Return the IDs of the rules a signed transaction breaks."""
+
+
+BY_RULES = "rules"
+BY_SPECIFICATION = "execution-specification"
+BY_AUTHOR = "author"
+
+
 class MempoolTest(BaseTest):
     """
     Filler type that tests whether a client admits a single transaction to
@@ -108,6 +135,14 @@ class MempoolTest(BaseTest):
     Versioned name of the admission rule set the expectation assumes,
     taken from the `mempool_ruleset` pytest fixture unless given.
     """
+    mempool_static_rules: StaticRules | None = None
+    """
+    The rules of the rule set that the fill checks every expectation
+    against, taken from the `mempool_static_rules` pytest fixture unless
+    given.
+    """
+    _sources: Counter[str] = PrivateAttr(default_factory=Counter)
+    """How many expectations each source checked."""
     chain_id: int = Field(
         default_factory=lambda: ChainConfigDefaults.chain_id,
         validate_default=True,
@@ -141,18 +176,43 @@ class MempoolTest(BaseTest):
             raise ValueError("`steps` replaces `tx` and `broadcast`")
         return self
 
-    def expectation_source(self) -> str:
-        """Return where the expected outcome comes from."""
-        if self.tx is None:
-            return "author"
-        if self.tx.error is not None:
-            return "execution-specification"
-        return "author"
+    def _by_static_rules(self, tx: Any, pending: bool) -> str:
+        """
+        Check what is expected of the signed `tx` against the rules its
+        fields decide, and return what checked the expectation.
+
+        A transaction expected pending breaks none of them. One expected
+        absent breaks only rules the test names, and at least one when
+        the test names no other kind of rule.
+        """
+        static = self.mempool_static_rules
+        assert static is not None
+        broken = set(static.broken(tx))
+        assert broken <= static.decided, (
+            f"the static rules name {sorted(broken - static.decided)}, "
+            "which they do not list as decided"
+        )
+        if pending:
+            assert not broken, (
+                f"a transaction expected pending breaks {sorted(broken)}"
+            )
+            return BY_AUTHOR
+        assert broken <= set(self.rules), (
+            "a transaction expected absent breaks "
+            f"{sorted(broken - set(self.rules))}, which the test does not "
+            "name"
+        )
+        if set(self.rules) <= static.decided:
+            assert broken, (
+                "a transaction expected absent breaks none of the rules "
+                "the test names, and its fields decide all of them"
+            )
+        return BY_RULES if broken else BY_AUTHOR
 
     def info(self) -> Dict[str, Any]:
         """Return the informative fields of the fixture's `_info`."""
         info: Dict[str, Any] = {
-            "expectationSource": self.expectation_source(),
+            "expectationSources": dict(sorted(self._sources.items())),
             "rules": self.rules,
         }
         if self.tx is not None and self.tx.error is not None:
@@ -438,6 +498,20 @@ class MempoolTest(BaseTest):
                 )
                 absent = {id(tx) for tx in [*step.not_pending, *bounded]}
                 for tx in step.pending:
+                    source = self._by_static_rules(in_pool(tx), pending=True)
+                    self._sources[BY_SPECIFICATION if heads else source] += 1
+                for tx in bounded:
+                    # Any of a bounded group may be the ones held.
+                    source = self._by_static_rules(in_pool(tx), pending=True)
+                    self._sources[source] += 1
+                for tx in step.not_pending:
+                    source = BY_SPECIFICATION
+                    if not heads:
+                        source = self._by_static_rules(
+                            in_pool(tx), pending=False
+                        )
+                    self._sources[source] += 1
+                for tx in step.pending:
                     assert id(tx) not in absent, (
                         "a transaction is expected pending or absent, not both"
                     )
@@ -505,6 +579,10 @@ class MempoolTest(BaseTest):
     def make_mempool_test_fixture(self, t8n: TransitionTool) -> FillResult:
         """Create a fixture from the mempool test definition."""
         assert self.mempool_ruleset, "no `mempool_ruleset` fixture is defined"
+        assert self.mempool_static_rules is not None, (
+            "no `mempool_static_rules` fixture is defined"
+        )
+        self._sources.clear()
         if self.tx is not None:
             if self.broadcast:
                 assert self.tx.error is None, (
@@ -528,6 +606,12 @@ class MempoolTest(BaseTest):
         if self.tx is not None:
             tx = self._signed(self.tx, fork, env)
             self._check_against_spec(t8n, tx, fork, env, pre_alloc)
+            source = BY_SPECIFICATION
+            if tx.error is None:
+                source = self._by_static_rules(
+                    tx, pending=bool(self.broadcast)
+                )
+            self._sources[source] += 1
             transaction = tx.rlp()
         else:
             steps = self._fixture_steps(t8n, fork, env, pre_alloc)
