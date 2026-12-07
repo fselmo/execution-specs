@@ -6,7 +6,7 @@ from typing import Any, List, Optional, Tuple
 import pytest
 
 from execution_testing.base_types import Hash
-from execution_testing.forks import Bogota, get_forks
+from execution_testing.forks import Bogota, PragueToOsakaAtTime15k, get_forks
 from execution_testing.test_types import EOA, Frame, Transaction
 
 from .. import harness, plugin
@@ -213,14 +213,38 @@ def test_every_fork_with_a_specification_names_transactions() -> None:
     and for one that runs as the fork it is built on, and a fork without
     one is refused by name.
     """
-    without = set()
+    without = {}
+    legacy = Transaction(
+        sender=EOA(key=1), to=0x10, gas_limit=21_000, gas_price=10
+    ).with_signature_and_sender()
     for fork in get_forks():
         try:
-            harness.hash_function(fork)
+            name = harness.hash_function(fork)
         except LookupError as error:
             assert fork.name() in str(error)
-            without.add(fork.name())
-    assert without == {"DAOFork", "ConstantinopleFix"}
+            without[fork.name()] = str(error).split(fork.name())[1].strip()
+            continue
+        assert name(bytes(legacy.rlp())) == legacy.hash, fork.name()
+    by_object = "does not name a transaction by its bytes"
+    assert without == {
+        "ConstantinopleFix": "",
+        **dict.fromkeys(
+            (
+                "Frontier",
+                "Homestead",
+                "DAOFork",
+                "TangerineWhistle",
+                "SpuriousDragon",
+                "Byzantium",
+                "Constantinople",
+                "Istanbul",
+                "MuirGlacier",
+            ),
+            by_object,
+        ),
+    }
+    with pytest.raises(LookupError, match="is two forks"):
+        harness.hash_function(PragueToOsakaAtTime15k)
 
 
 def test_the_hash_is_the_specification_of_the_fork(
