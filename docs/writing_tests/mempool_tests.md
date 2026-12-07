@@ -95,7 +95,7 @@ def test_expired_transaction_is_dropped(
 
 - `Submit(txs)` hands transactions to the pool, in order.
 - `AdvanceHead(timestamp, txs)` makes a block with exactly `txs` the new head. They need not have been submitted.
-- `Expect(pending, not_pending, at_most)` says what the pool holds. `at_most=[(count, group)]` bounds how many of `group` may be pending, for a rule that does not say which.
+- `Expect(pending, not_pending, at_most)` says what the pool holds. `at_most=[(count, group)]` bounds how many of `group` may be pending, for a rule that does not say which. `count` is at least one and below the size of `group`: a group of which none may be pending goes in `not_pending`.
 
 The fill refuses a test a consumer could not judge. The main rules:
 

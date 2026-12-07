@@ -448,10 +448,15 @@ class MempoolTest(BaseTest):
                         "a transaction expected pending must be valid"
                     )
                 for count, group in step.at_most:
-                    assert 0 <= count < len(group), (
-                        "a limit is at least zero and below the size of "
-                        "its group, or it bounds nothing"
+                    assert 1 <= count < len(group), (
+                        "a limit is at least one and below the size of its "
+                        "group, or it bounds nothing; a group of which none "
+                        "may be pending is `not_pending`"
                     )
+                    for tx in group:
+                        assert id(tx) not in mined_ids, (
+                            "a limit names no transaction a block took"
+                        )
                 for tx in [*step.not_pending, *bounded]:
                     in_pool(tx)
                 if heads:

@@ -66,6 +66,16 @@ class FixturePendingLimit(CamelModel):
     transactions: List[Hash]
     max_pending: ZeroPaddedHexNumber
 
+    @model_validator(mode="after")
+    def _bounds_something(self) -> "FixturePendingLimit":
+        """Refuse a limit that allows none, or all, of its transactions."""
+        if not 1 <= int(self.max_pending) < len(self.transactions):
+            raise ValueError(
+                "a limit is at least one and below the number of its "
+                "transactions; none of them pending is `notPending`"
+            )
+        return self
+
 
 class FixtureExpect(CamelModel):
     """
