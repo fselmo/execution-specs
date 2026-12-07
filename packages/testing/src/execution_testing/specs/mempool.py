@@ -348,9 +348,7 @@ class MempoolTest(BaseTest):
         assert self.rules, "a test with steps names the rules it exercises"
         signed: Dict[int, Any] = {}
         hashes: set[Any] = set()
-        pooled: Dict[int, int] = {}
-        """By transaction, how many heads had come when it was submitted."""
-        seen_pending: set[int] = set()
+        pooled: set[int] = set()
         mined_ids: set[int] = set()
         heads = 0
         head_timestamp = int(env.timestamp) - HEAD_BLOCK_TIME
@@ -385,7 +383,7 @@ class MempoolTest(BaseTest):
                         "the hashes they have seen"
                     )
                     self._check_against_spec(t8n, sign(tx), fork, after, state)
-                    pooled[id(tx)] = heads
+                    pooled.add(id(tx))
                 steps.append(
                     FixtureStep(
                         submit=[signed[id(tx)].rlp() for tx in step.txs]
@@ -449,23 +447,13 @@ class MempoolTest(BaseTest):
                     assert tx.error is None, (
                         "a transaction expected pending must be valid"
                     )
-                assert not (heads and step.at_most), (
-                    "a limit is judged before any new head: after one, "
-                    "name the transactions the head leaves pending"
-                )
                 for count, group in step.at_most:
                     assert 0 <= count < len(group), (
                         "a limit is at least zero and below the size of "
                         "its group, or it bounds nothing"
                     )
-                for tx in step.not_pending:
+                for tx in [*step.not_pending, *bounded]:
                     in_pool(tx)
-                    # Announced before a head, only an earlier expectation
-                    # tells a consumer that announcement is old.
-                    assert pooled[id(tx)] == heads or id(tx) in seen_pending, (
-                        "a transaction expected gone after a new head was "
-                        "expected pending before it"
-                    )
                 if heads:
                     # After a new head, the execution specification says
                     # what the next block could still include.
@@ -485,7 +473,6 @@ class MempoolTest(BaseTest):
                             "a transaction expected gone is still valid after "
                             "the new head"
                         )
-                seen_pending |= {id(tx) for tx in step.pending}
                 steps.append(
                     FixtureStep(
                         expect=FixtureExpect(

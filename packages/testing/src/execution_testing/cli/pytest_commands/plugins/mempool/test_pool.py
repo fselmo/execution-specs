@@ -159,6 +159,10 @@ def fixture_steps(
                     record["steps"].append(dict(step=index, seen=seen))
                     break
                 head_at = time.monotonic()
+                # From a new head on, a transaction sent before it is
+                # held if the client returns it by hash: what it
+                # announced before that head is no evidence either way.
+                held_before |= set(sides)
                 wanted_head = dict(
                     filled_as.model_dump(exclude_none=True),
                     timestamp=step.advance_head.timestamp,
@@ -205,7 +209,9 @@ def fixture_steps(
                     observer.wait_for(absent[-1], SETTLE)
                 # The pending ones last: a reply cut short lacks them,
                 # and then it shows nothing.
-                asked = [*absent, *expect.pending]
+                named = {*absent, *expect.pending}
+                unnamed = [h for h in sides if h not in named]
+                asked = [*unnamed, *absent, *expect.pending]
                 served = served_by_hash(observer, asked)
                 # A client re-checks its pool a moment after it takes a
                 # head: until then it may still serve what the head
@@ -248,6 +254,10 @@ def fixture_steps(
                     pending_seen=sum(
                         1 for h in expect.pending if sides[h].served
                     ),
+                    # Of everything submitted so far, named in this
+                    # step or not, how many the client returns by hash.
+                    pool=sum(1 for h in sides if h in served),
+                    submitted=len(sides),
                     # Seconds from the last new head until the pool
                     # agreed with it; none if it never did, or no head.
                     settled_after=settled,
