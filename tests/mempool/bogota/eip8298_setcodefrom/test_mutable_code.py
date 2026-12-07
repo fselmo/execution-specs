@@ -107,6 +107,7 @@ def test_helper_adopts_code(
     reverting = pre.deploy_contract(code=Op.REVERT(0, 0))
     helper = pre.deploy_contract(code=MUTABLE_HELPER)
     dependents = [relies_on(pre, helper) for _ in range(count)]
+    assert len({tx.sender for tx in dependents}) == count
     bystander = relies_on(pre, pre.deploy_contract(code=IMMUTABLE_HELPER))
     control = frame_tx(pre)
     adoption = Transaction(

@@ -97,6 +97,7 @@ def test_signer_adopts_code(
     signer = pre.fund_eoa(delegation=shell)
     other_signer = pre.fund_eoa(delegation=shell)
     dependents = [recovers(pre, signer) for _ in range(count)]
+    assert len({tx.sender for tx in dependents}) == count
     bystander = recovers(pre, other_signer)
     control = frame_tx(pre)
     adoption = Transaction(
