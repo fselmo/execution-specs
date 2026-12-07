@@ -38,6 +38,7 @@ class ScriptedObserver:
     def __init__(self, client: "ScriptedClient") -> None:
         self.client = client
         self.fetched: List[List[Hash]] = []
+        self.transaction_hash = transaction_hash
 
     def _announced(self, wanted: Hash) -> bool:
         raws = {transaction_hash(r): r for r in self.client.announced}
@@ -91,6 +92,7 @@ class ScriptedClient:
         self.built_from_pool = False
         self.closed = False
         self.canary = CANARY
+        self.transaction_hash = transaction_hash
         self.fee_recipients: List[Address] = []
         self.submitted: List[Bytes] = []
         self.head: Dict[str, Optional[int]] = script.get("head", {})
