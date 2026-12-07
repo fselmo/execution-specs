@@ -66,7 +66,7 @@ def recovers(pre: Alloc, signer: EOA) -> Transaction:
 
 
 @pytest.mark.parametrize("count", [2, 10, 50])
-def test_signer_adopts_code(
+def test_signer_disables_ecdsa(
     mempool_test: MempoolTestFiller,
     pre: Alloc,
     env: Environment,
@@ -75,21 +75,23 @@ def test_signer_adopts_code(
 ) -> None:
     """
     Drop every transaction whose validation recovers a signer once that
-    signer holds code: `ecrecover` then returns nothing for it.
+    signer holds an ECDSA-disabled delegation: `ecrecover` then returns
+    nothing for it.
 
-    `count` senders recover one signer. A block then has the signer adopt
-    code with `SETCODEFROM`, and all of them are invalid at once. A
+    `count` senders recover one signer. A block then has the signer
+    disable its key with `SETSELFDELEGATE`, and all of them are invalid
+    at once. A
     transaction that recovers another signer, and one that recovers
     none, stay pending. How many of the senders a node admits is its
     own limit and is not expected here: after the block none may be
     left, however many there were.
     """
     template = pre.deploy_contract(code=Op.STOP)
-    # Reverts unless the adoption succeeds, so the receipt of the block's
-    # transaction says whether the signer holds code.
+    # Reverts unless the instruction succeeds, so the receipt of the
+    # block's transaction says whether the signer's key is disabled.
     shell = pre.deploy_contract(
         code=Conditional(
-            condition=Op.SETCODEFROM(Op.CALLDATALOAD(0)),
+            condition=Op.SETSELFDELEGATE(Op.CALLDATALOAD(0)),
             if_true=Op.STOP,
             if_false=Op.REVERT(0, 0),
         )
