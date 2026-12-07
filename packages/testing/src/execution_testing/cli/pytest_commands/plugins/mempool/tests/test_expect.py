@@ -170,8 +170,9 @@ def test_expect_outcome(
 
 
 def test_mempool_fixtures_are_found_by_a_short_id(tmp_path: Path) -> None:
-    """Other formats' files are left out; no directory gives none."""
-    assert plugin.mempool_fixtures(None) == {}
+    """Other formats' files are left out; no directory is refused."""
+    with pytest.raises(pytest.UsageError, match="--input names"):
+        plugin.mempool_fixtures(None)
     (tmp_path / "other.json").write_text(
         '{"a::test_one[x]": {"txbytes": "0x"}}'
     )

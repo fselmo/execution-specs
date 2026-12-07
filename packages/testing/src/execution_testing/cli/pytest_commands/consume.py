@@ -23,6 +23,13 @@ def create_consume_command(
     """Initialize consume command with paths and processors."""
     processors: List[ArgumentProcessor] = [HelpFlagsProcessor("consume")]
 
+    if command_name == "mempool":
+        # Its plugin starts the clients and reads the fixtures itself.
+        return PytestCommand(
+            config_file="pytest-mempool.ini",
+            argument_processors=processors,
+            command_logic_test_paths=command_logic_test_paths,
+        )
     if is_hive:
         processors.extend(
             [
@@ -50,6 +57,10 @@ def get_command_logic_test_paths(command_name: str) -> List[Path]:
             / "simulators"
             / "simulator_logic"
             / f"test_via_{test_command}.py"
+        ]
+    elif command_name == "mempool":
+        command_logic_test_paths = [
+            Path("cli/pytest_commands/plugins/mempool/test_pool.py")
         ]
     elif command_name == "direct":
         command_logic_test_paths = [
@@ -137,6 +148,12 @@ def wirex() -> None:
 @consume_command(is_hive=True)
 def reorg() -> None:
     """Client consumes Engine API reorg tests (payload DAG + step script)."""
+    pass
+
+
+@consume_command(is_hive=True)
+def mempool() -> None:
+    """Client's transaction pool is judged by a mock devp2p peer."""
     pass
 
 
