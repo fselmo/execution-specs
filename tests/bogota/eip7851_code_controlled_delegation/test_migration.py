@@ -5,8 +5,13 @@ Tests of a key retirement in one frame transaction under
 
 import pytest
 from execution_testing import (
+    EOA,
     Account,
+    Address,
     Alloc,
+    AuthorizationTuple,
+    Block,
+    BlockchainTestFiller,
     Bytecode,
     Bytes,
     Conditional,
@@ -16,6 +21,7 @@ from execution_testing import (
     Op,
     StateTestFiller,
     Transaction,
+    TransactionException,
 )
 
 from ..eip8141_frame_transactions.spec import Spec
@@ -86,20 +92,96 @@ Check that the stored key signed this transaction and that the account
 now holds the ECDSA-disabled indicator.
 """
 
+REDELEGATE = (
+    require(Op.EQ(Op.CALLER, Op.ADDRESS))
+    + require(Op.SETSELFDELEGATE(Op.CALLDATALOAD(0)))
+    + Op.STOP
+)
+"""`redelegate(delegate)`, for the account itself."""
+
 WALLET = Conditional(
     condition=Op.ISZERO(Op.CALLDATASIZE),
     if_true=VERIFY,
     if_false=Conditional(
         condition=Op.EQ(Op.CALLDATASIZE, 64),
         if_true=MIGRATE,
-        if_false=SELF_CHECK,
+        if_false=Conditional(
+            condition=Op.EQ(Op.CALLDATASIZE, 32),
+            if_true=REDELEGATE,
+            if_false=SELF_CHECK,
+        ),
     ),
 )
+"""
+A wallet for these tests, dispatching on the size of its input: none
+verifies, one word redelegates, two words migrate, anything else is the
+self check.
+"""
+
+RECORDER = Op.SSTORE(0, Op.CALLER) + Op.STOP
+"""Code that stores its caller."""
+
+RECOVERING = (
+    Op.CALLDATACOPY(0, 0, 128)
+    + Op.POP(
+        Op.CALL(
+            gas=Op.GAS, address=1, args_size=128, ret_offset=128, ret_size=32
+        )
+    )
+    + Op.SSTORE(0, Op.MLOAD(128))
+    + Op.SSTORE(1, 1)
+    + Op.STOP
+)
+"""Code that stores what `ecRecover` returns for its input."""
+
+DIGEST = Bytes(b"signed before the key was retired").keccak256()
 
 
 def word(value: bytes) -> bytes:
     """Return `value` as a 32-byte calldata word."""
     return bytes(value).rjust(32, b"\0")
+
+
+def retirement(account: EOA, wallet: Address) -> Transaction:
+    """Return the transaction that retires `account`'s ECDSA key."""
+    possession = Bytes(word(account) + word(wallet)).keccak256()
+    return Transaction(
+        sender=account,
+        nonce=1,
+        frames=[
+            Frame.proof(account),
+            Frame.proof(PQ_KEY, msg=possession),
+            Frame.proof(PQ_KEY),
+            Frame.verify(gas_limit=60_000),
+            Frame.sender(
+                data=word(bytes(PQ_KEY)) + word(wallet),
+                flags=FrameFlag.ATOMIC_BATCH,
+                gas_limit=200_000,
+                state_gas_limit=200_000,
+            ),
+            Frame.sender(
+                data=b"\x01", gas_limit=200_000, state_gas_limit=200_000
+            ),
+        ],
+    )
+
+
+def call_as(
+    account: EOA, nonce: int, proof: Frame, **call: object
+) -> Transaction:
+    """
+    Return a frame transaction of `account` that `proof` authorizes and
+    whose one `SENDER` frame is `call`.
+    """
+    return Transaction(
+        sender=account,
+        nonce=nonce,
+        frames=[
+            proof,
+            Frame.verify(gas_limit=60_000),
+            Frame.sender(gas_limit=200_000, state_gas_limit=200_000, **call),
+        ],
+    )
 
 
 @pytest.mark.parametrize(
@@ -158,3 +240,134 @@ def test_key_retirement_in_one_transaction(
             },
         )
     state_test(pre=pre, tx=tx, post={account: after})
+
+
+@pytest.mark.parametrize(
+    "migrated",
+    [pytest.param(True, marks=pytest.mark.exception_test), False],
+)
+@pytest.mark.parametrize("old_path", ["ecdsa_transaction", "ecdsa_proof"])
+def test_retired_key_sends_no_transaction(
+    blockchain_test: BlockchainTestFiller,
+    pre: Alloc,
+    migrated: bool,
+    old_path: str,
+) -> None:
+    """
+    Reject a transaction the ECDSA key authorizes once the key is
+    retired: one it signs itself, and a frame transaction carrying its
+    secp256k1 proof. Both are valid for the same account before.
+    """
+    wallet = pre.deploy_contract(code=WALLET)
+    account = pre.fund_eoa(delegation=wallet)
+    recorder = pre.deploy_contract(code=RECORDER)
+    nonce = 2 if migrated else 1
+
+    if old_path == "ecdsa_transaction":
+        tx = Transaction(
+            sender=account, nonce=nonce, to=recorder, gas_limit=200_000
+        )
+        error = TransactionException.SENDER_NOT_EOA
+    else:
+        tx = call_as(account, nonce, Frame.proof(account), target=recorder)
+        error = TransactionException.TYPE_6_INVALID_FRAME_EXECUTION
+
+    blocks = []
+    if migrated:
+        tx.error = error
+        blocks.append(Block(txs=[retirement(account, wallet)]))
+        blocks.append(Block(txs=[tx], exception=error))
+        recorded = Account(storage={})
+    else:
+        blocks.append(Block(txs=[tx]))
+        recorded = Account(storage={0: account})
+    blockchain_test(pre=pre, blocks=blocks, post={recorder: recorded})
+
+
+@pytest.mark.parametrize("migrated", [True, False])
+def test_retired_key_authorizes_no_delegation(
+    blockchain_test: BlockchainTestFiller, pre: Alloc, migrated: bool
+) -> None:
+    """
+    Skip an EIP-7702 authorization the ECDSA key signs once the key is
+    retired. The same authorization redelegates the account before.
+    """
+    wallet = pre.deploy_contract(code=WALLET)
+    other = pre.deploy_contract(code=Op.STOP)
+    account = pre.fund_eoa(delegation=wallet)
+    authorize = Transaction(
+        sender=pre.fund_eoa(),
+        to=other,
+        gas_limit=200_000,
+        authorization_list=[
+            AuthorizationTuple(
+                address=other, nonce=2 if migrated else 1, signer=account
+            )
+        ],
+    )
+    if migrated:
+        txs = [retirement(account, wallet), authorize]
+        code = ECDSA_DISABLED + wallet
+    else:
+        txs = [authorize]
+        code = ECDSA_ENABLED + other
+    blockchain_test(
+        pre=pre,
+        blocks=[Block(txs=txs)],
+        post={account: Account(code=code)},
+    )
+
+
+@pytest.mark.parametrize("migrated", [True, False])
+def test_retired_key_is_not_recovered(
+    blockchain_test: BlockchainTestFiller, pre: Alloc, migrated: bool
+) -> None:
+    """
+    Return nothing from `ecRecover` for a signature of the ECDSA key once
+    the key is retired. The same signature recovers the account before.
+    """
+    wallet = pre.deploy_contract(code=WALLET)
+    account = pre.fund_eoa(delegation=wallet)
+    recovering = pre.deploy_contract(code=RECOVERING)
+    signature = account.sign_message(DIGEST)
+    recover = Transaction(
+        sender=pre.fund_eoa(),
+        to=recovering,
+        data=DIGEST + word(bytes([27 + signature[0]])) + signature[1:],
+        gas_limit=300_000,
+    )
+    txs = [retirement(account, wallet), recover] if migrated else [recover]
+    blockchain_test(
+        pre=pre,
+        blocks=[Block(txs=txs)],
+        post={
+            recovering: Account(storage={0: 0 if migrated else account, 1: 1}),
+        },
+    )
+
+
+@pytest.mark.parametrize("new_path", ["call", "redelegate"])
+def test_post_quantum_key_controls_the_account(
+    blockchain_test: BlockchainTestFiller, pre: Alloc, new_path: str
+) -> None:
+    """
+    After the retirement, authorize a frame transaction with the stored
+    key's proof alone: to make a call as the account, and to redelegate
+    it.
+    """
+    wallet = pre.deploy_contract(code=WALLET)
+    next_wallet = pre.deploy_contract(code=WALLET + Op.STOP)
+    account = pre.fund_eoa(delegation=wallet)
+    recorder = pre.deploy_contract(code=RECORDER)
+
+    if new_path == "call":
+        tx = call_as(account, 2, Frame.proof(PQ_KEY), target=recorder)
+        post = {recorder: Account(storage={0: account})}
+    else:
+        tx = call_as(account, 2, Frame.proof(PQ_KEY), data=word(next_wallet))
+        post = {account: Account(code=ECDSA_DISABLED + next_wallet)}
+    blockchain_test(
+        pre=pre,
+        blocks=[Block(txs=[retirement(account, wallet)]), Block(txs=[tx])],
+        post=post,
+    )
