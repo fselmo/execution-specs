@@ -34,14 +34,16 @@ from execution_testing.devp2p.gossip import (
     ObserverDeadError,
 )
 from execution_testing.devp2p.protocol import ForkSchedule, ProtocolError
-from execution_testing.fixtures.blockchain import FixtureHeader
+from execution_testing.fixtures.blockchain import (
+    FixtureHeader,
+    PayloadAttributes,
+)
 from execution_testing.forks import Fork
 from execution_testing.rpc import EngineRPC, EthRPC, TestingRPC
 from execution_testing.rpc.rpc_types import (
     ForkchoiceState,
     GetPayloadResponse,
     JSONRPCError,
-    PayloadAttributes,
     PayloadStatusEnum,
 )
 from execution_testing.test_types import (
