@@ -22,6 +22,7 @@ from typing import (
 )
 
 import requests
+from ethereum_spec_tools.forks import Hardfork
 from ethereum_types.bytes import Bytes as EthBytes
 from hive.client import Client, ClientType
 from hive.testing import HiveTest
@@ -166,8 +167,18 @@ def hash_function(fork: Fork) -> Callable[[bytes], Hash]:
     It is the execution specification's own: a fork may define the hash
     of a transaction type as something else than the hash of its bytes.
     """
-    module = f"ethereum.forks.{fork.name().lower()}.transactions"
-    spec_hash = importlib.import_module(module).get_transaction_hash
+    specifications = {
+        hardfork.title_case_name.replace(" ", ""): hardfork.name
+        for hardfork in Hardfork.discover()
+    }
+    # A fork that only changes parameters runs as the fork it is built on.
+    for name in (fork.name(), fork.transition_tool_name()):
+        if name in specifications:
+            break
+    else:
+        raise LookupError(f"no execution specification for {fork.name()}")
+    module = importlib.import_module(f"{specifications[name]}.transactions")
+    spec_hash = module.get_transaction_hash
     return lambda raw: Hash(spec_hash(EthBytes(raw)))
 
 
