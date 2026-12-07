@@ -110,9 +110,9 @@ IDs of the admission rules the test exercises, within `mempoolRuleset`, for exam
 
 Exception the execution specification raises for the transaction in the next block. Missing when the transaction is valid. Consumers do not check it.
 
-#### - `_info.mempool.expectationSource`: `str`
+#### - `_info.mempool.expectationSources`: `Dict[str, int]`
 
-Where the expected outcome comes from: `execution-specification` (a transaction the execution specification rejects, checked when filling) or `author` (a valid transaction, whose outcome under the admission rules is asserted by the test author). Consumers do not use it.
+How many of the fixture's expectations each source checked when filling: `execution-specification` (what the specification rejects, or what the next block could still include after a new head), `rules` (a transaction expected absent that breaks a named rule its fields decide) or `author` (asserted by the test author; the fill only checked that the transaction breaks no rule its fields decide, or only rules the test names). Consumers do not use it.
 
 ### `FixtureStep`
 

@@ -21,6 +21,7 @@ from .mempool import (
     MempoolTest,
     MempoolTestFiller,
     MempoolTestSpec,
+    StaticRules,
     Submit,
 )
 from .reorg import ReorgBlock, ReorgTest, ReorgTestFiller, ReorgTestSpec
@@ -57,6 +58,7 @@ __all__ = (
     "MempoolTest",
     "Submit",
     "MempoolTestFiller",
+    "StaticRules",
     "MempoolTestSpec",
     "NoTraceErrors",
     "OpcodeTarget",

@@ -24,6 +24,7 @@ MODULE_TEMPLATE = textwrap.dedent(
         Expect,
         Op,
         MempoolTestFiller,
+        StaticRules,
         Submit,
         Transaction,
         TransactionException,
@@ -90,6 +91,9 @@ MODULE_TEMPLATE = textwrap.dedent(
             steps={steps},
             rules=["A_RULE"],
             mempool_ruleset="a-ruleset",
+            mempool_static_rules=StaticRules(
+                decided=frozenset(), broken=lambda _: []
+            ),
         )
     """
 )
