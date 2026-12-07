@@ -54,6 +54,7 @@ def test_sload_in_validation_prefix(
 - `broadcast`: whether the client must broadcast the transaction. A transaction with an `error` is never broadcast.
 - `rules`: IDs of the admission rules the test exercises, from the EIP directory's `MempoolRule`. A valid transaction that is not broadcast must name the rules it breaks.
 - `mempool_ruleset`: the versioned name of the admission rule set the expectation assumes. Optional: the `mempool_ruleset` fixture in `tests/mempool/conftest.py` provides it (`public-mempool-v1`). A tree for another rule set overrides the fixture in its own `conftest.py`. A test can also pass it, or parametrize `mempool_ruleset` to fill once per rule set; the test function then takes `mempool_ruleset` as an argument.
+- `mempool_static_rules`: the rules of that rule set a transaction's fields decide, as a `StaticRules`. Optional in the same way: the fixture beside `mempool_ruleset` provides the EIP directory's `STATIC_RULES`. A fill without one fails.
 
 ## A test with steps
 
@@ -117,7 +118,7 @@ When filling, the framework runs the transaction against the execution specifica
 | `broadcast=False` with `tx.error` set | raise `tx.error` |
 | `broadcast=False` without `tx.error` | accept the transaction |
 
-A test therefore cannot mistake a consensus rule for a mempool rule: a refusal by admission rules (`rules` without `tx.error`) of a transaction the execution specification rejects fails the fill. For a valid transaction, the outcome under the admission rules is not checked, whether it is broadcast or refused: those fixtures have `author` as their `_info.mempool.expectationSource`. Checking it would need an executable specification of the admission rules, which the fill could run alongside the execution specification.
+A test therefore cannot mistake a consensus rule for a mempool rule: a refusal by admission rules (`rules` without `tx.error`) of a transaction the execution specification rejects fails the fill. For a valid transaction, the fill checks the outcome against the rules its fields decide (`mempool_static_rules`): a transaction expected pending breaks none, and one expected absent breaks only rules the test names, and at least one when the test names no other kind of rule. A rule that needs execution or the pool's state is not checked: `_info.mempool.expectationSources` counts those expectations under `author`.
 
 ## Expectations the execution specification cannot check
 

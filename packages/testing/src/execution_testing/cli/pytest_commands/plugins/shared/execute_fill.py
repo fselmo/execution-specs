@@ -36,6 +36,7 @@ ALL_FIXTURE_PARAMETERS = {
     "genesis_environment",
     "env",
     "mempool_ruleset",
+    "mempool_static_rules",
 }
 """
 List of test parameters that have a default fixture value which can be

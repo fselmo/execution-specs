@@ -23,10 +23,13 @@ from execution_testing.test_types import (
     Transaction,
 )
 
-from ..mempool import AdvanceHead, Expect, MempoolTest, Submit
+from ..mempool import AdvanceHead, Expect, MempoolTest, StaticRules, Submit
 
 HEAD = 988
 ENV = Environment(timestamp=HEAD + 12)
+
+
+NO_STATIC_RULES = StaticRules(decided=frozenset(), broken=lambda _: [])
 
 
 def transaction(key: int, **fields: Any) -> Transaction:
@@ -88,7 +91,13 @@ def spec(monkeypatch: pytest.MonkeyPatch) -> Any:
 
 def filled(steps: List[Any]) -> List[FixtureStep]:
     """Return the fixture's steps for a test made of `steps`."""
-    test = MempoolTest(fork=Bogota, pre=Alloc(), steps=steps, rules=["A_RULE"])
+    test = MempoolTest(
+        fork=Bogota,
+        pre=Alloc(),
+        steps=steps,
+        rules=["A_RULE"],
+        mempool_static_rules=NO_STATIC_RULES,
+    )
     no_t8n: Any = None
     return test._fixture_steps(no_t8n, Bogota, ENV, Alloc())
 
@@ -493,3 +502,142 @@ def test_a_fixture_is_one_shape() -> None:
     for shape, message in shapes:
         with pytest.raises(ValueError, match=message):
             MempoolFixture(**base, **shape)
+
+
+SHAPE = "A_STATIC_RULE"
+OTHER = "ANOTHER_STATIC_RULE"
+
+
+def breaking(*keys_and_rules: Any) -> StaticRules:
+    """Return static rules that the sender with each key breaks as given."""
+    by_sender = {
+        EOA(key=key, nonce=0): list(rules) for key, rules in keys_and_rules
+    }
+    return StaticRules(
+        decided=frozenset({SHAPE, OTHER}),
+        broken=lambda tx: by_sender[tx.sender]
+        if tx.sender in by_sender
+        else [],
+    )
+
+
+def judged(static: Any, rules: List[str], absent: bool = True) -> Any:
+    """Fill `control` beside a transaction from key 2; return the sources."""
+    control, subject = transaction(1), transaction(2)
+    expect = Expect(pending=[control], not_pending=[subject])
+    if not absent:
+        expect = Expect(pending=[control, subject])
+    test = MempoolTest(
+        fork=Bogota,
+        pre=Alloc(),
+        steps=[Submit(txs=[control, subject]), expect],
+        rules=rules,
+        mempool_static_rules=static,
+    )
+    no_t8n: Any = None
+    test._fixture_steps(no_t8n, Bogota, ENV, Alloc())
+    return test.info()["expectationSources"]
+
+
+def test_static_rules_judge_every_expectation(spec: Any) -> None:
+    """An absence the rules explain is theirs; the rest is the author's."""
+    del spec
+    assert judged(breaking((2, [SHAPE])), [SHAPE]) == dict(author=1, rules=1)
+    # Nothing static is broken, and the test names a rule that is not.
+    assert judged(breaking(), [SHAPE, "A_RULE"]) == dict(author=2)
+    assert judged(breaking(), ["A_RULE"], absent=False) == dict(author=2)
+    refusals: List[Any] = [
+        (breaking((2, [SHAPE])), [SHAPE], False, "expected pending breaks"),
+        (breaking((1, [SHAPE])), [SHAPE], True, "expected pending breaks"),
+        (breaking((2, [OTHER])), [SHAPE], True, "does not name"),
+        (breaking((2, [SHAPE, OTHER])), [SHAPE], True, "does not name"),
+        (breaking(), [SHAPE], True, "breaks none of the rules"),
+        (breaking(), [SHAPE, OTHER], True, "breaks none of the rules"),
+        (breaking((2, ["A_TYPO"])), ["A_TYPO"], True, "not list as decided"),
+    ]
+    for static, rules, absent, message in refusals:
+        with pytest.raises(AssertionError, match=message):
+            judged(static, rules, absent)
+
+
+def test_a_bounded_group_breaks_no_static_rule(spec: Any) -> None:
+    """Any of the group may be held, so each must be admissible."""
+    del spec
+    control, a, b = transaction(1), transaction(2), transaction(3)
+    test = MempoolTest(
+        fork=Bogota,
+        pre=Alloc(),
+        steps=[
+            Submit(txs=[control, a, b]),
+            Expect(pending=[control], at_most=[(1, [a, b])]),
+        ],
+        rules=["A_RULE"],
+        mempool_static_rules=breaking((3, [SHAPE])),
+    )
+    no_t8n: Any = None
+    with pytest.raises(AssertionError, match="expected pending breaks"):
+        test._fixture_steps(no_t8n, Bogota, ENV, Alloc())
+
+
+def test_after_a_head_the_specification_is_the_source(spec: Any) -> None:
+    """What the specification judged is counted as its own."""
+    a, b = transaction(1), transaction(2)
+    spec.invalid = {b.with_signature_and_sender().hash}
+    test = MempoolTest(
+        fork=Bogota,
+        pre=Alloc(),
+        steps=[
+            Submit(txs=[a, b]),
+            Expect(pending=[a, b]),
+            AdvanceHead(timestamp=HEAD + 12),
+            Expect(pending=[a], not_pending=[b]),
+        ],
+        rules=["A_RULE"],
+        mempool_static_rules=NO_STATIC_RULES,
+    )
+    no_t8n: Any = None
+    test._fixture_steps(no_t8n, Bogota, ENV, Alloc())
+    assert test.info()["expectationSources"] == {
+        "author": 2,
+        "execution-specification": 2,
+    }
+
+
+def test_a_fill_needs_static_rules() -> None:
+    """A tree that provides none is told, not filled unchecked."""
+    test = MempoolTest(
+        fork=Bogota,
+        pre=Alloc(),
+        tx=transaction(1),
+        broadcast=True,
+        mempool_ruleset="a-ruleset",
+    )
+    no_t8n: Any = None
+    with pytest.raises(AssertionError, match="mempool_static_rules"):
+        test.make_mempool_test_fixture(no_t8n)
+
+
+def test_static_rules_judge_a_single_transaction(spec: Any) -> None:
+    """One transaction and its outcome are held to the same rules."""
+    del spec
+
+    def source(broadcast: bool, static: StaticRules) -> Any:
+        test = MempoolTest(
+            fork=Bogota,
+            pre=Alloc().with_genesis_accounts(),
+            tx=transaction(2),
+            broadcast=broadcast,
+            rules=[SHAPE],
+            mempool_ruleset="a-ruleset",
+            mempool_static_rules=static,
+        )
+        no_t8n: Any = None
+        test.make_mempool_test_fixture(no_t8n)
+        return test.info()["expectationSources"]
+
+    assert source(False, breaking((2, [SHAPE]))) == dict(rules=1)
+    assert source(True, breaking()) == dict(author=1)
+    with pytest.raises(AssertionError, match="expected pending breaks"):
+        source(True, breaking((2, [SHAPE])))
+    with pytest.raises(AssertionError, match="breaks none of the rules"):
+        source(False, breaking())
