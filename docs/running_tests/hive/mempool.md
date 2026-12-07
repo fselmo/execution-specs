@@ -18,9 +18,7 @@ A fixture without `steps` is replayed as its single transaction. When that trans
 
     ```bash
     export HIVE_SIMULATOR=http://127.0.0.1:3000
-    P=packages/testing/src/execution_testing/cli/pytest_commands
-    uv run pytest -c $P/pytest_ini_files/pytest-mempool.ini $P/plugins/mempool/test_pool.py \
-        --mempool-fixtures fixtures --pool-report report
+    uv run consume mempool --input fixtures --pool-report report
     ```
 
 Each fixture gets a client of its own, so a run takes about ten seconds per fixture and client. A run is one process. To go faster, run one process per client (`-k <client name>`), each with its own `--pool-report`, and merge the reports:
