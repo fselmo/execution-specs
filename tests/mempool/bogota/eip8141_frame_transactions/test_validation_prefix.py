@@ -380,3 +380,38 @@ def test_recognized_prefix(
         control=frame_tx(pre, eoa=eoa),
         rule=MempoolRule.PREFIX_SHAPE,
     )
+
+
+@pytest.mark.parametrize(
+    "prefix", ["two_deploys", "expiry_after_deploy", "verify_without_scope"]
+)
+def test_unrecognized_prefix(
+    mempool_test: MempoolTestFiller, pre: Alloc, prefix: str
+) -> None:
+    """
+    Refuse a prefix with a second `deploy` frame, with the expiry
+    verifier frame after `deploy`, or with a `VERIFY` frame of no scope
+    that is not the expiry verifier's; admit the recognized form of each.
+    """
+    plain = Frame(
+        mode=FrameMode.DEFAULT,
+        flags=0,
+        target=pre.deploy_contract(code=Op.STOP),
+        gas_limit=10_000,
+        state_gas_limit=0,
+    )
+    expiry = expiry_frame(FAR_DEADLINE)
+    if prefix == "two_deploys":
+        forbidden, control = [plain, plain], [plain]
+    elif prefix == "verify_without_scope":
+        forbidden = [plain.copy(mode=FrameMode.VERIFY)]
+        control = [expiry]
+    else:
+        forbidden, control = [plain, expiry], [expiry, plain]
+    refused_beside_control(
+        mempool_test,
+        pre,
+        forbidden=frame_tx(pre, before=forbidden, verify_gas=30_000),
+        control=frame_tx(pre, before=control, verify_gas=30_000),
+        rule=MempoolRule.PREFIX_SHAPE,
+    )
