@@ -39,7 +39,8 @@ from execution_testing.fixtures.blockchain import (
     FixtureHeader,
     PayloadAttributes,
 )
-from execution_testing.forks import Fork
+from execution_testing.forks import Fork, TransitionFork
+from execution_testing.forks.transition_base_fork import TransitionBaseClass
 from execution_testing.rpc import EngineRPC, EthRPC, TestingRPC
 from execution_testing.rpc.rpc_types import (
     ForkchoiceState,
@@ -164,7 +165,7 @@ WARM_UP_SINK = Address(0x9C01_0000_0000_0000_0000_0000_0000_0000_0000_0001)
 WARM_UP_KEY = 0x9C01 << 64
 
 
-def hash_function(fork: Fork) -> Callable[[bytes], Hash]:
+def hash_function(fork: Fork | TransitionFork) -> Callable[[bytes], Hash]:
     """
     Return the function that names a transaction of `fork` by its bytes.
 
@@ -172,16 +173,26 @@ def hash_function(fork: Fork) -> Callable[[bytes], Hash]:
     of a transaction type as something else than the hash of its bytes.
     """
     specifications = {
-        hardfork.title_case_name.replace(" ", ""): hardfork.name
+        hardfork.title_case_name.replace(" ", "").lower(): hardfork.name
         for hardfork in Hardfork.discover()
     }
+    if issubclass(fork, TransitionBaseClass):
+        raise LookupError(f"{fork.name()} is two forks: name one of them")
     # A fork that only changes parameters runs as the fork it is built on.
     for name in (fork.name(), fork.transition_tool_name()):
-        if name in specifications:
+        if name.lower() in specifications:
             break
     else:
         raise LookupError(f"no execution specification for {fork.name()}")
-    module = importlib.import_module(f"{specifications[name]}.transactions")
+    module = importlib.import_module(
+        f"{specifications[name.lower()]}.transactions"
+    )
+    if not hasattr(module, "decode_transaction"):
+        # Before typed transactions the specification hashes a decoded
+        # transaction, and would hash these bytes as a byte string.
+        raise LookupError(
+            f"{fork.name()} does not name a transaction by its bytes"
+        )
     spec_hash = module.get_transaction_hash
     return lambda raw: Hash(spec_hash(EthBytes(raw)))
 
