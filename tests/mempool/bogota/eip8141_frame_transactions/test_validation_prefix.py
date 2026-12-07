@@ -44,7 +44,6 @@ REFERENCE_SPEC_VERSION = ref_spec_8141.version
 
 pytestmark = pytest.mark.valid_from("Bogota")
 
-SECP256K1_SIGNATURE_GAS = 2_800
 EXPIRY_GAS = 30_000
 FAR_DEADLINE = 4_102_444_800  # 2100-01-01
 
@@ -247,9 +246,11 @@ def prefix_of(pre: Alloc, shape: str, total: int) -> Transaction:
     if shape == "self_verify":
         return frame_tx(pre, verify_gas=total)
     if shape == "self_verify_codeless":
-        return frame_tx(
-            pre, eoa=True, verify_gas=total - SECP256K1_SIGNATURE_GAS
-        )
+        # The sender's proof frame is part of the prefix, at the budget
+        # the framework gives the one it adds.
+        sender = pre.fund_eoa(BALANCE)
+        proof_gas = int(Frame.proof(sender).gas_limit)
+        return frame_tx(pre, sender=sender, verify_gas=total - proof_gas)
     if shape == "only_verify_pay":
         return frame_tx(pre, payer=paymaster(pre), verify_gas=total - PAY_GAS)
     assert shape == "expiry_self_verify"
