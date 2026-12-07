@@ -209,7 +209,10 @@ def mempool_fixtures(directory: Optional[Path]) -> Dict[str, MempoolFixture]:
         if not isinstance(content, dict):
             continue
         for name, raw in content.items():
-            if not isinstance(raw, dict) or "mempoolRuleset" not in raw:
+            if not isinstance(raw, dict) or (
+                raw.get("_info", {}).get("fixture-format")
+                != MempoolFixture.format_name
+            ):
                 # Not a mempool fixture: another format's, or an index.
                 continue
             short = fixture_id(name)
