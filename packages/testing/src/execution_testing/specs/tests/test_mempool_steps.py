@@ -102,11 +102,11 @@ def hash_of(steps: List[FixtureStep], step: int, index: int) -> Hash:
 
 def test_steps_are_written_as_given(spec: Any) -> None:
     """Each step keeps its order, its transactions and its expectation."""
-    a, b, c, d = (transaction(key) for key in (1, 2, 3, 4))
+    a, b, c, d, e = (transaction(key) for key in (1, 2, 3, 4, 5))
     steps = filled(
         [
-            Submit(txs=[a, b, c]),
-            Expect(pending=[c], not_pending=[a], at_most=[(0, [b])]),
+            Submit(txs=[a, b, c, e]),
+            Expect(pending=[c], not_pending=[a], at_most=[(1, [b, e])]),
             AdvanceHead(timestamp=HEAD + 12, txs=[d]),
             Expect(pending=[c]),
         ]
@@ -115,13 +115,13 @@ def test_steps_are_written_as_given(spec: Any) -> None:
         "submit" if s.submit else "head" if s.advance_head else "expect"
         for s in steps
     ] == ["submit", "expect", "head", "expect"]
-    ha, hb, hc = (hash_of(steps, 0, i) for i in range(3))
-    assert len({ha, hb, hc}) == 3 and spec.alone == [ha, hb, hc]
+    ha, hb, hc, he = (hash_of(steps, 0, i) for i in range(4))
+    assert len({ha, hb, hc, he}) == 4 and spec.alone == [ha, hb, hc, he]
     first = steps[1].expect
     assert isinstance(first, FixtureExpect)
     assert (first.pending, first.not_pending) == ([hc], [ha])
     (limit,) = first.limits
-    assert (limit.transactions, int(limit.max_pending)) == ([hb], 0)
+    assert (limit.transactions, int(limit.max_pending)) == ([hb, he], 1)
     head = steps[2].advance_head
     assert head is not None and int(head.timestamp) == HEAD + 12
     assert len(head.transactions) == 1
@@ -221,7 +221,7 @@ def test_shapes_the_fill_refuses(spec: Any) -> None:
             "needs a pending control",
         ),
         (
-            lambda: [Submit(txs=[a, b]), Expect(at_most=[(0, [a])])],
+            lambda: [Submit(txs=[a, b]), Expect(at_most=[(1, [a, b])])],
             "needs a pending control",
         ),
         (lambda: [Submit(txs=[a]), Expect()], "names a transaction"),
@@ -237,7 +237,7 @@ def test_shapes_the_fill_refuses(spec: Any) -> None:
         (
             lambda: [
                 Submit(txs=[a, b]),
-                Expect(pending=[a], at_most=[(0, [a, b])]),
+                Expect(pending=[a], at_most=[(1, [a, b])]),
             ],
             "not both",
         ),
@@ -251,9 +251,18 @@ def test_shapes_the_fill_refuses(spec: Any) -> None:
         (
             lambda: [
                 Submit(txs=[a, b, c]),
-                Expect(pending=[c], at_most=[(-1, [a, b])]),
+                Expect(pending=[c], at_most=[(0, [a, b])]),
             ],
             "bounds nothing",
+        ),
+        (
+            lambda: [
+                Submit(txs=[a, b, c]),
+                Expect(pending=[c]),
+                AdvanceHead(timestamp=HEAD + 12, txs=[a]),
+                Expect(pending=[c], at_most=[(1, [a, b])]),
+            ],
+            "no transaction a block took",
         ),
         (
             lambda: [
@@ -367,8 +376,17 @@ def test_a_fixture_step_is_one_action() -> None:
         FixtureExpect(not_pending=[Hash(1)])
     with pytest.raises(ValueError, match="needs a pending control"):
         FixtureExpect(
-            limits=[FixturePendingLimit(transactions=[Hash(1)], max_pending=0)]
+            limits=[
+                FixturePendingLimit(
+                    transactions=[Hash(1), Hash(2)], max_pending=1
+                )
+            ]
         )
+    for allowed in (0, 2):
+        with pytest.raises(ValueError, match="at least one and below"):
+            FixturePendingLimit(
+                transactions=[Hash(1), Hash(2)], max_pending=allowed
+            )
     with pytest.raises(ValueError, match="names a transaction"):
         FixtureExpect()
 
@@ -378,12 +396,12 @@ def test_an_absence_after_a_head_needs_no_earlier_sight(spec: Any) -> None:
     After a head a consumer judges by what the client returns by hash,
     so a transaction never named before, and a limit, can be named then.
     """
-    a, b, c = transaction(1), transaction(2), transaction(3)
+    a, b, c, d = (transaction(key) for key in (1, 2, 3, 4))
     steps = [
-        Submit(txs=[a, b, c]),
+        Submit(txs=[a, b, c, d]),
         Expect(pending=[c]),
         AdvanceHead(timestamp=HEAD + 12),
-        Expect(pending=[c], not_pending=[a], at_most=[(0, [b])]),
+        Expect(pending=[c], not_pending=[a], at_most=[(1, [b, d])]),
     ]
     # The specification still has to agree that `a` is gone by then.
     with pytest.raises(AssertionError, match="still valid after the new head"):

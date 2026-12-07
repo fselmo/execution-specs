@@ -170,7 +170,7 @@ The group of transactions.
 
 #### - `maxPending`: [`ZeroPaddedHexNumber`](./common_types.md#zeropaddedhexnumber)
 
-How many of the group may be executable (pending) at most.
+How many of the group may be executable (pending) at most: at least one, and fewer than the group holds.
 
 ### `FixtureHead`
 
