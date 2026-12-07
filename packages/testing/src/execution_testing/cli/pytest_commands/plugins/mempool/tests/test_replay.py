@@ -11,7 +11,6 @@ from execution_testing.devp2p.gossip import (
     ObserverDeadError,
     SessionEnd,
     Sighting,
-    transaction_hash,
 )
 from execution_testing.fixtures.mempool import (
     FixtureAdvanceHead,
@@ -25,11 +24,21 @@ from .. import harness, test_pool
 from ..harness import Submission
 from ..plugin import PoolReport
 
-A, B, C = (Bytes(b"\x06" + bytes([n]) * 40) for n in (1, 2, 3))
+A, B, C, D = (Bytes(b"\x06" + bytes([n]) * 40) for n in (1, 2, 3, 4))
 NEXT = FixtureNextBlock(number=2, timestamp=112, base_fee_per_gas=7)
 FEES = Address(0xFEE)
 CANARY = Bytes(b"\x02" + bytes(40))
-H = {raw: transaction_hash(raw) for raw in (A, B, C)}
+
+
+def transaction_hash(raw: bytes) -> Hash:
+    """
+    Name a transaction as a fork may: not by the hash of its bytes, so a
+    path that still hashes the bytes names another transaction.
+    """
+    return Hash(Bytes(b"fork" + bytes(raw)).keccak256())
+
+
+H = {raw: transaction_hash(raw) for raw in (A, B, C, D)}
 
 
 class ScriptedObserver:
@@ -211,6 +220,41 @@ UNDER_A_LIMIT = [
 ]
 
 
+NAMED_AFTER_THE_HEAD = [
+    FixtureStep(submit=[A, C]),
+    expect(pending=[A]),
+    FixtureStep(
+        advance_head=FixtureAdvanceHead(
+            timestamp=100, fee_recipient=FEES, next_block=NEXT
+        )
+    ),
+    expect(pending=[A, C]),
+]
+"""C is first expected after the head, when only its being served counts."""
+
+TWO_HEADS = [
+    FixtureStep(submit=[A, C]),
+    expect(pending=[C]),
+    FixtureStep(
+        advance_head=FixtureAdvanceHead(
+            timestamp=100, fee_recipient=FEES, next_block=NEXT
+        )
+    ),
+    FixtureStep(submit=[B]),
+    FixtureStep(
+        advance_head=FixtureAdvanceHead(
+            timestamp=112,
+            fee_recipient=FEES,
+            next_block=FixtureNextBlock(
+                number=3, timestamp=124, base_fee_per_gas=7
+            ),
+        )
+    ),
+    expect(pending=[C], not_pending=[A, B]),
+]
+"""B is submitted between two heads: both make its announcement old news."""
+
+
 def seen_in(row: Dict[str, Any]) -> str:
     """Return what the replay saw, having checked the outcome it gave."""
     seen = row.get("seen", harness.AS_EXPECTED)
@@ -290,6 +334,18 @@ def replay(
         (UNDER_A_LIMIT, dict(refuse=[B]), harness.AS_EXPECTED, "pass"),
         (UNDER_A_LIMIT, dict(refuse=[A, B]), harness.AS_EXPECTED, "pass"),
         (UNDER_A_LIMIT, dict(), harness.OVER_LIMIT, "fail"),
+        (NAMED_AFTER_THE_HEAD, dict(), harness.AS_EXPECTED, "pass"),
+        (
+            NAMED_AFTER_THE_HEAD,
+            dict(refuse=[C]),
+            harness.NOT_ADMITTED,
+            "fail",
+        ),
+        (NAMED_AFTER_THE_HEAD, dict(evict=[C]), harness.POOL_EMPTIED, "fail"),
+        (TWO_HEADS, dict(evict=[A, B]), harness.AS_EXPECTED, "pass"),
+        (TWO_HEADS, dict(evict=[A]), harness.SERVED_FORBIDDEN, "fail"),
+        (TWO_HEADS, dict(evict=[B]), harness.SERVED_FORBIDDEN, "fail"),
+        (TWO_HEADS, dict(evict=[A, B, C]), harness.POOL_EMPTIED, "fail"),
     ],
 )
 def test_replay(
@@ -609,22 +665,23 @@ def test_every_sight_has_the_outcome_the_docs_give_it() -> None:
 
 
 UNNAMED_BEFORE = [
-    FixtureStep(submit=[A, B, C]),
+    FixtureStep(submit=[A, B, C, D]),
     expect(pending=[C]),
     FixtureStep(
         advance_head=FixtureAdvanceHead(
             timestamp=100, fee_recipient=FEES, next_block=NEXT
         )
     ),
-    expect(pending=[C], not_pending=[A], limit=0, of=[B]),
+    expect(pending=[C], not_pending=[A], limit=1, of=[B, D]),
 ]
-"""A and B are first named after the head: announced before it, as all are."""
+"""A, B and D are first named after the head: announced before it, as all."""
 
 
 @pytest.mark.parametrize(
     "script,seen,end",
     [
         (dict(evict=[A, B]), harness.AS_EXPECTED, "pass"),
+        (dict(evict=[A, B, D]), harness.AS_EXPECTED, "pass"),
         (dict(evict=[B]), harness.SERVED_FORBIDDEN, "fail"),
         (dict(evict=[A]), harness.OVER_LIMIT, "fail"),
         # Never taken, they are absent after the head as before it.
@@ -651,5 +708,18 @@ def test_a_row_counts_the_whole_pool(
     """Each step says how many of all the submissions the client holds."""
     played = replay(tmp_path, monkeypatch, UNNAMED_BEFORE, evict=[A, B])
     before, after = played.row["steps"]
-    assert (before["pool"], before["submitted"]) == (3, 3)
-    assert (after["pool"], after["submitted"]) == (1, 3)
+    assert (before["pool"], before["submitted"]) == (4, 4)
+    assert (after["pool"], after["submitted"]) == (2, 4)
+
+
+def test_a_hash_no_submission_has_is_named_in_the_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fixture filled with another hash function says so, not KeyError."""
+    stranger = FixtureStep(
+        expect=FixtureExpect(pending=[Hash(1)], not_pending=[])
+    )
+    played = replay(tmp_path, monkeypatch, [FixtureStep(submit=[A]), stranger])
+    assert played.end == "fail"
+    assert played.row["outcome"] == harness.INCONCLUSIVE
+    assert "no submission has" in played.row["unreadable"]

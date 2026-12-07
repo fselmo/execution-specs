@@ -23,7 +23,7 @@ import ethereum_rlp as eth_rlp
 import pytest
 from ethereum_types.numeric import Uint
 
-from execution_testing.base_types import Hash
+from execution_testing.base_types import Bytes, Hash
 from execution_testing.test_types import EOA, Frame, Transaction
 
 from .. import gossip as gossip_module
@@ -353,6 +353,64 @@ class TestSightings:
         assert sighting is not None
         assert sighting is peer.sighting(transaction_hash(TYPED))
         assert not sighting.announced
+
+
+def _fork_hash(transaction: bytes) -> Hash:
+    """Name a transaction as a fork may: not by the hash of its bytes."""
+    return Hash(Bytes(b"fork" + bytes(transaction)).keccak256())
+
+
+class TestForkHash:
+    """A peer told how its fork names transactions names them that way."""
+
+    def test_what_the_client_sends_is_named_by_the_fork(self) -> None:
+        """Sightings and replies are keyed by the fork's hash."""
+        peer, session = _peer(transaction_hash=_fork_hash)
+        _handle(
+            peer,
+            session,
+            MessageCode.TRANSACTIONS,
+            encode_transactions([TYPED]),
+        )
+        assert set(peer.snapshot().sightings) == {_fork_hash(TYPED)}
+        _handle(
+            peer,
+            session,
+            MessageCode.POOLED_TRANSACTIONS,
+            encode_pooled_transactions(999, [LEGACY]),
+        )
+        assert set(peer.snapshot().unasked) == {_fork_hash(LEGACY)}
+
+    def test_a_fetch_by_the_fork_hash_is_served(self) -> None:
+        """The reply to a fetch is matched by the fork's hash."""
+        peer = _unconnected(transaction_hash=_fork_hash)
+        session = _ClientSession(peer, [])
+        session.held = {_fork_hash(tx): tx for tx in (TYPED, LEGACY)}
+        _observe(peer, session)
+        wanted = _fork_hash(TYPED)
+        assert peer.fetch([wanted], timeout=1) == [TYPED]
+        assert peer.snapshot().served == {wanted: TYPED}
+        # A reply holding a transaction that was not asked for.
+        session.held[_fork_hash(LEGACY)] = TYPED
+        peer.fetch([_fork_hash(LEGACY)], timeout=1)
+        assert set(peer.snapshot().unasked) == {wanted}
+
+    def test_what_the_peer_offers_is_named_by_the_fork(self) -> None:
+        """Announcements carry the fork's hash, and it is what is served."""
+        peer, session = _peer(transaction_hash=_fork_hash)
+        peer.announce_transactions([TYPED])
+        ((_, payload),) = session.messages
+        (announcement,) = decode_new_pooled_transaction_hashes(payload)
+        assert announcement.hash == _fork_hash(TYPED)
+        session.messages.clear()
+        _handle(
+            peer,
+            session,
+            MessageCode.GET_POOLED_TRANSACTIONS,
+            encode_get_pooled_transactions(7, [_fork_hash(TYPED)]),
+        )
+        ((_, payload),) = session.messages
+        assert decode_pooled_transactions(payload) == (7, [TYPED])
 
 
 class _ClientSession(RecordingSession):
