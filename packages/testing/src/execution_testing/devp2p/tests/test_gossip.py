@@ -169,8 +169,12 @@ class TestHelpers:
         """The framework's own hash and type are the independent vector."""
         transaction = build()
         encoded = bytes(transaction.rlp())
-        assert transaction_hash(encoded) == transaction.hash
         assert transaction_type(encoded) == transaction.ty
+        if transaction.frames is None:
+            # A fork names a frame transaction as it sees fit, not
+            # always by the hash of its bytes: a peer is given that
+            # function.
+            assert transaction_hash(encoded) == transaction.hash
 
     def test_an_empty_transaction_has_no_type(self) -> None:
         """Empty bytes are refused by name, not with an `IndexError`."""
