@@ -46,6 +46,7 @@ def lane_client(lane: str, *to_dial: FakeSender) -> Any:
     client.sender = None
     client.senders = []
     client.submissions = []
+    client.transaction_hash = transaction_hash
     client.observer = None
     client.rpc_sent = []
     dials = list(to_dial)
@@ -195,6 +196,7 @@ def posting(monkeypatch: pytest.MonkeyPatch, *replies: Any) -> Any:
     client: Any = PoolClient.__new__(PoolClient)
     client.lane = "rpc"
     client.submissions = []
+    client.transaction_hash = transaction_hash
     client.client = SimpleNamespace(ip="10.0.0.9")
     client.posts = []
     answers = list(replies)
