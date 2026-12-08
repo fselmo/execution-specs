@@ -1,9 +1,14 @@
-"""Test how a built block pairs the transition tool's receipts."""
+"""
+Test that a block fails to fill when the transition tool's transactions root
+or receipt transaction hashes disagree with the framework's.
+"""
 
 from types import SimpleNamespace
 from typing import Any, List, Sequence
 
-from execution_testing.base_types import Bloom, Hash, HexNumber
+import pytest
+
+from execution_testing.base_types import Bloom, Bytes, Hash, HexNumber
 from execution_testing.client_clis.cli_types import (
     LazyAllocJson,
     RejectedTransaction,
@@ -143,6 +148,119 @@ def _receipt_hashes(built: BuiltBlock) -> List[Hash]:
     return [receipt.transaction_hash for receipt in receipts]
 
 
+def test_matching_root_and_hashes_fill() -> None:
+    """A transition tool that agrees with the framework fills."""
+    tx = _tx(0)
+    built = _build(
+        [tx],
+        _TransitionTool(
+            transactions_trie=Hash(Transaction.list_root([tx])),
+            receipt_hashes=[tx.hash],
+        ),
+    )
+    assert _receipt_hashes(built) == [tx.hash]
+
+
+def test_wrong_transactions_root_fails() -> None:
+    """A transactions root the framework does not compute fails the fill."""
+    tx = _tx(0)
+    with pytest.raises(
+        Exception,
+        match=(
+            f"block number 2: the transition tool reports transactions root "
+            f"{Hash(1)}"
+        ),
+    ):
+        _build(
+            [tx],
+            _TransitionTool(
+                transactions_trie=Hash(1), receipt_hashes=[tx.hash]
+            ),
+        )
+
+
+def test_root_leaves_out_rejected_transaction() -> None:
+    """
+    The transition tool's root covers only the transactions it executed,
+    while the header's covers the whole body.
+    """
+    executed, rejected = _tx(0), _tx(1, error=INVALID)
+    built = _build(
+        [executed, rejected],
+        _TransitionTool(
+            transactions_trie=Hash(Transaction.list_root([executed])),
+            receipt_hashes=[executed.hash],
+            rejected=[1],
+        ),
+    )
+    assert built.header.transactions_trie == Hash(
+        Transaction.list_root([executed, rejected])
+    )
+
+
+def test_root_over_rejected_transaction_fails() -> None:
+    """
+    A transition tool whose root still covers a transaction it rejected
+    fails the fill.
+    """
+    executed, rejected = _tx(0), _tx(1, error=INVALID)
+    body_root = Hash(Transaction.list_root([executed, rejected]))
+    with pytest.raises(
+        Exception,
+        match=f"reports transactions root {body_root}, but the framework",
+    ):
+        _build(
+            [executed, rejected],
+            _TransitionTool(
+                transactions_trie=body_root,
+                receipt_hashes=[executed.hash],
+                rejected=[1],
+            ),
+        )
+
+
+def test_receipt_for_rejected_transaction_fails() -> None:
+    """A receipt for a transaction the transition tool rejected is refused."""
+    executed, rejected = _tx(0), _tx(1, error=INVALID)
+    built = _build(
+        [executed, rejected],
+        _TransitionTool(
+            transactions_trie=Hash(Transaction.list_root([executed])),
+            receipt_hashes=[executed.hash, rejected.hash],
+            rejected=[1],
+        ),
+    )
+    with pytest.raises(
+        Exception,
+        match=(
+            "block number 2: the transition tool reports 2 receipts for 1 "
+            "executed transactions"
+        ),
+    ):
+        built.get_fixture_block()
+
+
+def test_missing_receipt_fails() -> None:
+    """Receipts that stop short of the executed transactions are refused."""
+    first, second = _tx(0), _tx(1)
+    built = _build(
+        [first, second],
+        _TransitionTool(
+            transactions_trie=Hash(Transaction.list_root([first, second])),
+            receipt_hashes=[first.hash, second.hash],
+        ),
+    )
+    built.result.receipts.pop()
+    with pytest.raises(
+        Exception,
+        match=(
+            "block number 2: the transition tool reports 1 receipts for 2 "
+            "executed transactions"
+        ),
+    ):
+        built.get_fixture_block()
+
+
 def test_receipts_pair_with_executed_transactions() -> None:
     """
     A rejected transaction ahead of an executed one has no receipt, so the
@@ -159,3 +277,79 @@ def test_receipts_pair_with_executed_transactions() -> None:
         invalid_tx_not_last=True,
     )
     assert _receipt_hashes(built) == [executed.hash]
+
+
+@pytest.mark.parametrize(
+    "reported_hash",
+    [pytest.param(Hash(2), id="wrong"), pytest.param(None, id="missing")],
+)
+def test_receipt_hash_mismatch_fails(reported_hash: Hash | None) -> None:
+    """
+    A receipt hash the framework does not compute, or none at all, fails
+    the fill and names the transaction's position in the block.
+    """
+    first, second = _tx(0), _tx(1)
+    built = _build(
+        [first, second],
+        _TransitionTool(
+            transactions_trie=Hash(Transaction.list_root([first, second])),
+            receipt_hashes=[first.hash, reported_hash],
+        ),
+    )
+    with pytest.raises(
+        Exception,
+        match=(
+            f"block number 2, transaction 1: the transition tool reports "
+            f"transaction hash {reported_hash}, but the framework computes "
+            f"{second.hash}"
+        ),
+    ):
+        built.get_fixture_block()
+
+
+def test_sealing_backend_needs_no_root() -> None:
+    """
+    A backend that seals the block reports a placeholder root, as
+    `ClientBackend` does: the sealed hash covers the header's root.
+    """
+    tx = _tx(0)
+    sealed = _build(
+        [tx],
+        _TransitionTool(
+            transactions_trie=Hash(Transaction.list_root([tx])),
+            receipt_hashes=[tx.hash],
+        ),
+    ).header.block_hash
+    built = _build(
+        [tx],
+        _TransitionTool(
+            transactions_trie=Hash(0),
+            receipt_hashes=[tx.hash],
+            block_hash=sealed,
+        ),
+    )
+    assert built.header.block_hash == sealed
+
+
+def test_rlp_override_is_left_out_of_root_and_hash() -> None:
+    """
+    The transition tool executes a transaction without its `rlp_override`,
+    which only the block body carries.
+    """
+    executed = _tx(0)
+    overridden = _tx(0)
+    overridden.rlp_override = Bytes(executed.rlp() + b"\x00")
+    assert overridden.hash != executed.hash
+
+    built = _build(
+        [overridden],
+        _TransitionTool(
+            transactions_trie=Hash(Transaction.list_root([executed])),
+            receipt_hashes=[executed.hash],
+        ),
+    )
+    assert built.header.transactions_trie == Hash(
+        Transaction.list_root([overridden])
+    )
+    # The fixture's receipt names the transaction the body carries.
+    assert _receipt_hashes(built) == [overridden.hash]

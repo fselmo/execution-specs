@@ -1175,6 +1175,24 @@ class Transaction(
         """Create a copy of the transaction with a modified nonce."""
         return self.copy(nonce=nonce)
 
+    def without_rlp_override(self) -> "Transaction":
+        """
+        Return the transaction as a transition tool executes it: without the
+        `rlp_override` that only the block body carries.
+        """
+        if self.rlp_override is None:
+            return self
+        # `copy` refuses frame transactions, so copy the model and drop the
+        # cached values the override shaped, such as the hash. Signing a
+        # frame transaction signs its frames in place, so the copy gets its
+        # own frames, as in `with_signature_and_sender`.
+        update: Dict[str, Any] = {"rlp_override": None}
+        if self.frames is not None:
+            update["frames"] = [frame.model_copy() for frame in self.frames]
+        executed = self.model_copy(update=update)
+        executed._drop_cached_properties()
+        return executed
+
     @cached_property
     def signature_bytes(self) -> Bytes:
         """Returns the serialized bytes of the transaction signature."""

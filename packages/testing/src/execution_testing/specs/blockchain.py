@@ -666,16 +666,31 @@ class BuiltBlock(CamelModel):
                 for rejected_tx in self.result.rejected_transactions
             }
             executed = [
-                tx
+                (tx_index, tx)
                 for tx_index, tx in enumerate(self.txs)
                 if tx_index not in rejected
             ]
-            receipts = [
-                FixtureTransactionReceipt.from_transaction_receipt(receipt, tx)
-                for tx, receipt in zip(
-                    executed, self.result.receipts, strict=True
+            if len(self.result.receipts) != len(executed):
+                raise Exception(
+                    f"block number {int(self.env.number)}: the transition "
+                    f"tool reports {len(self.result.receipts)} receipts for "
+                    f"{len(executed)} executed transactions"
                 )
-            ]
+            receipts = []
+            for (tx_index, tx), receipt in zip(
+                executed, self.result.receipts, strict=True
+            ):
+                try:
+                    receipts.append(
+                        FixtureTransactionReceipt.from_transaction_receipt(
+                            receipt, tx
+                        )
+                    )
+                except ValueError as e:
+                    raise Exception(
+                        f"block number {int(self.env.number)}, transaction "
+                        f"{tx_index}: {e}"
+                    ) from e
         fixture_block = FixtureBlockBase(
             header=self.header,
             txs=[FixtureTransaction.from_transaction(tx) for tx in self.txs],
@@ -1355,6 +1370,39 @@ class BlockchainTest(BaseTest):
                     "header field it does not report differs from its own"
                 )
 
+        rejected_indices = [
+            int(rejected_tx.index)
+            for rejected_tx in (
+                transition_tool_output.result.rejected_transactions
+            )
+        ]
+        # A sealing backend reports a placeholder root, and the sealed hash
+        # above already covers the header's. Otherwise the transition tool's
+        # root covers the transactions it executed, which leaves out those it
+        # rejected and any `rlp_override`.
+        if sealed_hash is None:
+            if rejected_indices or any(
+                tx.rlp_override is not None for tx in txs
+            ):
+                executed_root = Hash(
+                    Transaction.list_root(
+                        [
+                            tx.without_rlp_override()
+                            for tx_index, tx in enumerate(txs)
+                            if tx_index not in rejected_indices
+                        ]
+                    )
+                )
+            else:
+                executed_root = header.transactions_trie
+            t8n_root = transition_tool_output.result.transactions_trie
+            if t8n_root != executed_root:
+                raise Exception(
+                    f"block number {int(env.number)}: the transition tool "
+                    f"reports transactions root {t8n_root}, but the "
+                    f"framework computes {executed_root}"
+                )
+
         if block.header_verify is not None:
             # Verify the header after transition tool processing.
             try:
@@ -1426,12 +1474,6 @@ class BlockchainTest(BaseTest):
                     f"!= {computed_block_access_list_hash}"
                 )
 
-        rejected_indices = [
-            int(rejected_tx.index)
-            for rejected_tx in (
-                transition_tool_output.result.rejected_transactions
-            )
-        ]
         if t8n_bal is not None and rejected_indices and sealed_hash is None:
             # The transition tool numbers transactions by the count of
             # accepted ones, as clients do. The block body still carries the

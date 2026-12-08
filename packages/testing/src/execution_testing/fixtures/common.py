@@ -228,7 +228,19 @@ class FixtureTransactionReceipt(CamelModel, RLPSerializable):
         receipt: TransactionReceipt,
         tx: Transaction,
     ) -> "FixtureTransactionReceipt":
-        """Return FixtureTransactionReceipt from a TransactionReceipt."""
+        """
+        Return FixtureTransactionReceipt from a TransactionReceipt.
+
+        Raise if the receipt does not carry the hash of the transaction the
+        transition tool executed, which is `tx` without its `rlp_override`.
+        """
+        executed_tx = tx.without_rlp_override()
+        if receipt.transaction_hash != executed_tx.hash:
+            raise ValueError(
+                "the transition tool reports transaction hash "
+                f"{receipt.transaction_hash}, but the framework computes "
+                f"{executed_tx.hash}"
+            )
         model_as_dict = receipt.model_dump(
             exclude_none=True, include=set(cls.model_fields.keys())
         ) | {"ty": tx.ty, "transaction_hash": tx.hash}

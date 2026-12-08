@@ -58,16 +58,28 @@ class _Backend:
         """Return no traces."""
         return None
 
-    def evaluate(self, **_kwargs: Any) -> TransitionToolOutput:
-        """Return the fixed outcome; receipts only if it was imported."""
+    def evaluate(
+        self, *, transition_tool_data: Any, **_kwargs: Any
+    ) -> TransitionToolOutput:
+        """
+        Return the fixed outcome for `transition_tool_data`'s transactions;
+        receipts only if it was imported.
+        """
+        txs = transition_tool_data.txs
         result = Result(
             state_root=Hash(0),
-            transactions_trie=Hash(0),
+            transactions_trie=Hash(Transaction.list_root(txs)),
             receipts_root=Hash(0),
             logs_hash=Hash(0),
             logs_bloom=Bloom(0),
             receipts=(
-                [TransactionReceipt(cumulative_gas_used=GAS_USED)]
+                [
+                    TransactionReceipt(
+                        transaction_hash=tx.hash,
+                        cumulative_gas_used=GAS_USED,
+                    )
+                    for tx in txs
+                ]
                 if self.imported
                 else []
             ),

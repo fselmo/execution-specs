@@ -543,6 +543,34 @@ def test_frame_tx_copy_unsupported(
         copy_transaction(tx)
 
 
+def test_without_rlp_override_keeps_the_caller_unsigned() -> None:
+    """
+    Stripping the override of an unsigned frame transaction gives the copy
+    its own frames, so hashing the copy leaves the caller's frames unsigned.
+    """
+
+    def build() -> Transaction:
+        return Transaction(
+            sender=EOA(key=SIGNING_KEY),
+            gas_limit=100_000,
+            frames=[Frame.verify(gas_limit=50_000), Frame.sender(target=1)],
+        )
+
+    tx = build()
+    tx.rlp_override = Bytes(b"\xc0")
+    assert tx.frames is not None and tx.frames[0].signed_by is not None
+
+    executed = tx.without_rlp_override()
+    assert executed.frames is not None
+    assert all(
+        copied is not frame
+        for copied, frame in zip(executed.frames, tx.frames, strict=True)
+    )
+    assert executed.hash == build().hash
+    assert executed.rlp() == build().rlp()
+    assert tx.frames[0].signed_by is not None
+
+
 @pytest.mark.parametrize(
     "budget",
     [
