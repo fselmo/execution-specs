@@ -150,11 +150,28 @@ def test_fixtures_of_both_shapes_are_collected(tmp_path: Path) -> None:
         plugin.mempool_fixtures(tmp_path)
     (tmp_path / "again.json").unlink()
     # A mempool fixture that lacks a field is refused, not left out.
-    broken = json.loads((tmp_path / "some.json").read_text())
+    whole = (tmp_path / "some.json").read_text()
+    broken = json.loads(whole)
     del broken["t.py::test_single[x]"]["mempoolRuleset"]
     (tmp_path / "some.json").write_text(json.dumps(broken))
     with pytest.raises(ValueError, match="mempoolRuleset"):
         plugin.mempool_fixtures(tmp_path)
+    # Nor is one that lost what says it is a mempool fixture.
+    infos: List[Any] = [{}, {"fixture-format": "mempool_tests"}, None, []]
+    for info in infos:
+        lost = json.loads(whole)
+        lost["t.py::test_single[x]"]["_info"] = info
+        (tmp_path / "some.json").write_text(json.dumps(lost))
+        with pytest.raises(pytest.UsageError, match="has a mempool rule set"):
+            plugin.mempool_fixtures(tmp_path)
+    # Another format's fixture beside ours is passed over.
+    beside = json.loads(whole)
+    beside["t.py::test_state[x]"] = {"_info": {"fixture-format": "state_test"}}
+    (tmp_path / "some.json").write_text(json.dumps(beside))
+    assert set(plugin.mempool_fixtures(tmp_path)) == {
+        "stepped[x]",
+        "single[x]",
+    }
 
 
 def test_warm_up_keeps_enough_back(group: PoolGroup) -> None:
