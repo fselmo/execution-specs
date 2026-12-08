@@ -569,9 +569,20 @@ def test_static_rules_judge_every_expectation(spec: Any) -> None:
     # A judge answers for exactly the rules it is said to decide: one
     # that lost a rule would leave its absences to the author unseen.
     kept = {SHAPE: False, OTHER: False}
-    for answer in ({}, {SHAPE: True}, kept | {"A_RULE": False}, [SHAPE]):
+    renamed = {SHAPE: False, "A_RULE": False}
+    for answer in ({}, {SHAPE: True}, kept | {"A_RULE": False}, renamed):
         refusals.append(
             (breaking(answer=answer), [SHAPE], True, "judge answered")
+        )
+    # Nor does anything but a truth value read as kept or as broken.
+    for value in (None, 0, 1, "no"):
+        refusals.append(
+            (
+                breaking(answer={SHAPE: value, OTHER: False}),
+                ["A_RULE"],
+                True,
+                "answers True or False",
+            )
         )
     outside = StaticRules(
         rules=frozenset({SHAPE}),
@@ -582,8 +593,6 @@ def test_static_rules_judge_every_expectation(spec: Any) -> None:
     for static, rules, absent, message in refusals:
         with pytest.raises(AssertionError, match=message):
             judged(static, rules, absent)
-    with pytest.raises(AssertionError):
-        judged(breaking(answer={SHAPE: "no", OTHER: False}), [SHAPE])
 
 
 def test_a_bounded_group_breaks_no_static_rule(spec: Any) -> None:
@@ -795,7 +804,7 @@ def test_a_limit_names_only_valid_transactions(spec: Any) -> None:
     bad = transaction(3, error=TransactionException.NONCE_MISMATCH_TOO_LOW)
     steps = [
         Submit(txs=[control, a, bad]),
-        Expect(pending=[control], at_most=[(1, [a, bad])]),
+        Expect(pending=[control], at_most=[(1, [bad, a])]),
     ]
     with pytest.raises(AssertionError, match="a limit names must be valid"):
         sources(steps, NO_STATIC_RULES)
