@@ -2,9 +2,11 @@
 
 import importlib
 import importlib.util
+import pkgutil
 import re
 from typing import List, Set
 
+import ethereum.forks
 import pytest
 
 from execution_testing.base_types import Address
@@ -29,19 +31,23 @@ def forks_in_the_specification() -> List[Fork]:
     ]
 
 
-def spec_delegation_markers(fork: Fork) -> Set[bytes]:
+def spec_delegation_designations(fork: Fork) -> Set[bytes]:
     """
-    Return the delegation markers the specification of `fork` defines,
-    every `*DELEGATION_MARKER` constant of its delegation module.
+    Return the designations the specification of `fork` accepts, found by
+    asking its `is_valid_delegation` about every `0xef` prefix followed
+    by an address, whatever the specification names its constants.
     """
     module_name = f"{spec_fork_module(fork)}.vm.eoa_delegation"
     if importlib.util.find_spec(module_name) is None:
         return set()
-    module = importlib.import_module(module_name)
+    is_valid_delegation = importlib.import_module(
+        module_name
+    ).is_valid_delegation
+    prefixes = (bytes([0xEF, a, b]) for a in range(256) for b in range(256))
     return {
-        value
-        for name, value in vars(module).items()
-        if name.endswith("DELEGATION_MARKER")
+        prefix
+        for prefix in prefixes
+        if is_valid_delegation(prefix + bytes(Address(0x1234)))
     }
 
 
@@ -53,7 +59,27 @@ def test_delegation_designations_match_the_specification(fork: Fork) -> None:
     """
     designations = fork.delegation_designations()
     assert len(set(designations)) == len(designations)
-    assert {bytes(d) for d in designations} == spec_delegation_markers(fork)
+    assert {bytes(d) for d in designations} == spec_delegation_designations(
+        fork
+    )
+
+
+def test_every_delegating_specification_fork_is_checked() -> None:
+    """
+    Every specification package with a delegation module maps to a fork,
+    so the test above cannot skip a fork that delegates.
+    """
+    checked = {spec_fork_module(fork) for fork in forks_in_the_specification()}
+    delegating = [
+        f"ethereum.forks.{package.name}"
+        for package in pkgutil.iter_modules(ethereum.forks.__path__)
+        if importlib.util.find_spec(
+            f"ethereum.forks.{package.name}.vm.eoa_delegation"
+        )
+        is not None
+    ]
+    assert delegating
+    assert set(delegating) <= checked
 
 
 def test_delegation_designations_start_at_prague() -> None:
