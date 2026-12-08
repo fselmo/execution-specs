@@ -22,9 +22,7 @@ class EIP7851(BaseFork):
     @classmethod
     def valid_opcodes(cls) -> List[Opcodes]:
         """Add SETSELFDELEGATE."""
-        return [Opcodes.SETSELFDELEGATE] + super(
-            EIP7851, cls
-        ).valid_opcodes()
+        return [Opcodes.SETSELFDELEGATE] + super(EIP7851, cls).valid_opcodes()
 
     @classmethod
     def opcode_gas_map(
