@@ -514,14 +514,14 @@ def breaking(*keys_and_rules: Any, answer: Any = None) -> StaticRules:
     """
     Return a rule set of three rules that decides `SHAPE` and `OTHER`,
     broken by the sender with each key as given. Its judge returns
-    `answer` when one is given.
+    `answer` for the sender with key 2 when one is given.
     """
     by_sender = {
         EOA(key=key, nonce=0): list(rules) for key, rules in keys_and_rules
     }
 
     def judge(tx: Any) -> Any:
-        if answer is not None:
+        if answer is not None and tx.sender == EOA(key=2, nonce=0):
             return answer
         broken = by_sender[tx.sender] if tx.sender in by_sender else []
         return {rule: rule in broken for rule in (SHAPE, OTHER)}
@@ -570,20 +570,29 @@ def test_static_rules_judge_every_expectation(spec: Any) -> None:
     # that lost a rule would leave its absences to the author unseen.
     kept = {SHAPE: False, OTHER: False}
     renamed = {SHAPE: False, "A_RULE": False}
-    for answer in ({}, {SHAPE: True}, kept | {"A_RULE": False}, renamed):
-        refusals.append(
-            (breaking(answer=answer), [SHAPE], True, "judge answered")
-        )
     # Nor does anything but a truth value read as kept or as broken.
-    for value in (None, 0, 1, "no"):
-        refusals.append(
-            (
-                breaking(answer={SHAPE: value, OTHER: False}),
-                ["A_RULE"],
-                True,
-                "answers True or False",
+    # Both hold for a transaction expected pending and for one absent.
+    for absent in (True, False):
+        for answer in (
+            {},
+            {SHAPE: True},
+            kept | {"A_RULE": False},
+            renamed,
+            [SHAPE, OTHER],
+        ):
+            refusals.append(
+                (breaking(answer=answer), [SHAPE], absent, "judge answered")
             )
-        )
+        for value in (None, 0, 1, "no"):
+            for rule in (SHAPE, OTHER):
+                refusals.append(
+                    (
+                        breaking(answer=kept | {rule: value}),
+                        [SHAPE],
+                        absent,
+                        "answers True or False",
+                    )
+                )
     outside = StaticRules(
         rules=frozenset({SHAPE}),
         decided=frozenset({SHAPE, OTHER}),
@@ -800,11 +809,18 @@ def test_an_expectation_changes_only_after_something_happened(
 def test_a_limit_names_only_valid_transactions(spec: Any) -> None:
     """What may be pending is valid; what is not goes in `not_pending`."""
     del spec
-    control, a = transaction(1), transaction(2)
-    bad = transaction(3, error=TransactionException.NONCE_MISMATCH_TOO_LOW)
-    steps = [
-        Submit(txs=[control, a, bad]),
-        Expect(pending=[control], at_most=[(1, [bad, a])]),
-    ]
-    with pytest.raises(AssertionError, match="a limit names must be valid"):
-        sources(steps, NO_STATIC_RULES)
+    invalid = TransactionException.NONCE_MISMATCH_TOO_LOW
+    for place in range(3):
+        control, a, b, c = (transaction(key) for key in (1, 2, 3, 4))
+        bad = transaction(5, error=invalid)
+        limits = [
+            [(1, [bad, a]), (1, [b, c])],
+            [(1, [a, bad]), (1, [b, c])],
+            [(1, [b, c]), (1, [a, bad])],
+        ][place]
+        steps = [
+            Submit(txs=[control, a, b, c, bad]),
+            Expect(pending=[control], at_most=limits),
+        ]
+        with pytest.raises(AssertionError, match="limit names must be valid"):
+            sources(steps, NO_STATIC_RULES)
