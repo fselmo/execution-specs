@@ -256,7 +256,9 @@ def test_retired_key_sends_no_transaction(
     """
     Reject a transaction the ECDSA key authorizes once the key is
     retired: one it signs itself, and a frame transaction carrying its
-    secp256k1 proof. Both are valid for the same account before.
+    secp256k1 proof. Both are valid for the same account before. The
+    first is the protocol's rule; the proof still verifies, and it is the
+    wallet that no longer approves for it once it stores another key.
     """
     wallet = pre.deploy_contract(code=WALLET)
     account = pre.fund_eoa(delegation=wallet)
@@ -346,14 +348,17 @@ def test_retired_key_is_not_recovered(
     )
 
 
-@pytest.mark.parametrize("new_path", ["call", "redelegate"])
+@pytest.mark.parametrize(
+    "new_path", ["call", "redelegate", "redelegate_twice"]
+)
 def test_post_quantum_key_controls_the_account(
     blockchain_test: BlockchainTestFiller, pre: Alloc, new_path: str
 ) -> None:
     """
     After the retirement, authorize a frame transaction with the stored
-    key's proof alone: to make a call as the account, and to redelegate
-    it.
+    key's proof alone: to make a call as the account, to redelegate it,
+    and to redelegate it again in the next frame, which already runs the
+    code the first frame delegated to.
     """
     wallet = pre.deploy_contract(code=WALLET)
     next_wallet = pre.deploy_contract(code=WALLET + Op.STOP)
@@ -363,9 +368,21 @@ def test_post_quantum_key_controls_the_account(
     if new_path == "call":
         tx = call_as(account, 2, Frame.proof(PQ_KEY), target=recorder)
         post = {recorder: Account(storage={0: account})}
-    else:
+    elif new_path == "redelegate":
         tx = call_as(account, 2, Frame.proof(PQ_KEY), data=word(next_wallet))
         post = {account: Account(code=ECDSA_DISABLED + next_wallet)}
+    else:
+        last_wallet = pre.deploy_contract(code=WALLET + Op.INVALID)
+        tx = call_as(account, 2, Frame.proof(PQ_KEY), data=word(next_wallet))
+        assert tx.frames is not None
+        tx.frames.append(
+            Frame.sender(
+                data=word(last_wallet),
+                gas_limit=200_000,
+                state_gas_limit=200_000,
+            )
+        )
+        post = {account: Account(code=ECDSA_DISABLED + last_wallet)}
     blockchain_test(
         pre=pre,
         blocks=[Block(txs=[retirement(account, wallet)]), Block(txs=[tx])],
