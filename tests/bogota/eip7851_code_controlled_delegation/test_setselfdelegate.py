@@ -5,7 +5,9 @@ Tests of `SETSELFDELEGATE` and the ECDSA-disabled delegation of
 
 import pytest
 from execution_testing import (
+    AccessList,
     Account,
+    Address,
     Alloc,
     AuthorizationTuple,
     Block,
@@ -20,6 +22,7 @@ from execution_testing import (
     StateTestFiller,
     Storage,
     Transaction,
+    compute_create_address,
 )
 
 REFERENCE_SPEC_GIT_PATH = "EIPS/eip-7851.md"
@@ -86,15 +89,22 @@ def test_disables_ecdsa_and_defers_the_write(
     )
 
 
+@pytest.mark.parametrize("high_bits", [b"", b"\xff" * 12])
 def test_zero_address_changes_nothing(
-    state_test: StateTestFiller, pre: Alloc
+    state_test: StateTestFiller, pre: Alloc, high_bits: bytes
 ) -> None:
-    """Push `0` and leave the delegation alone for the zero address."""
+    """
+    Push `0` and leave the delegation alone for the zero address, whatever
+    the bits above it in the stack item.
+    """
     wallet = pre.deploy_contract(code=WALLET)
     start = Storage({1: 5})  # type: ignore[dict-item]
     account = pre.fund_eoa(delegation=wallet, storage=start)
     tx = Transaction(
-        sender=pre.fund_eoa(), to=account, data=word(b""), gas_limit=200_000
+        sender=pre.fund_eoa(),
+        to=account,
+        data=word(high_bits + bytes(20)),
+        gas_limit=200_000,
     )
     state_test(
         pre=pre,
@@ -204,7 +214,15 @@ def batching_wallet(call: Op) -> Bytecode:
 
 @pytest.mark.parametrize("ecdsa", ["enabled", "disabled"])
 @pytest.mark.parametrize(
-    "reached", ["own_code", "other_code", "other_code_through_a_module"]
+    "reached",
+    [
+        "own_code",
+        "the_delegate",
+        "the_account",
+        "other_code",
+        "other_code_with_the_zero_address",
+        "other_code_through_a_module",
+    ],
 )
 @pytest.mark.parametrize("call", [Op.DELEGATECALL, Op.CALLCODE])
 def test_only_the_delegated_code_runs_the_instruction(
@@ -215,16 +233,27 @@ def test_only_the_delegated_code_runs_the_instruction(
     ecdsa: str,
 ) -> None:
     """
-    Redelegate from a copy of the account's own delegate code that the
-    account runs through `call`; halt in other code it runs that way,
-    directly or one call deeper, whichever indicator the account holds.
+    Redelegate from the account's delegate code when the account runs it
+    through `call`, at a copy, at the delegate or at the account itself;
+    halt in other code it runs that way, directly or one call deeper and
+    also for the zero address, whichever indicator the account holds.
     """
     wallet = pre.deploy_contract(code=batching_wallet(call))
     new_delegate = pre.deploy_contract(code=Op.STOP)
+    account = pre.fund_eoa(delegation=wallet)
+    redelegates = reached in ("own_code", "the_delegate", "the_account")
+    argument = new_delegate
     if reached == "own_code":
         target = pre.deploy_contract(code=batching_wallet(call))
+    elif reached == "the_delegate":
+        target = wallet
+    elif reached == "the_account":
+        target = account
     elif reached == "other_code":
         target = pre.deploy_contract(code=PROBE)
+    elif reached == "other_code_with_the_zero_address":
+        target = pre.deploy_contract(code=PROBE)
+        argument = Address(0)
     else:
         probe = pre.deploy_contract(code=PROBE)
         target = pre.deploy_contract(
@@ -235,7 +264,6 @@ def test_only_the_delegated_code_runs_the_instruction(
                 if_false=Op.REVERT(0, 0),
             )
         )
-    account = pre.fund_eoa(delegation=wallet)
     relayer = pre.fund_eoa()
     txs = []
     marker = ECDSA_ENABLED
@@ -253,12 +281,12 @@ def test_only_the_delegated_code_runs_the_instruction(
         Transaction(
             sender=relayer,
             to=account,
-            data=word(target) + word(new_delegate),
+            data=word(target) + word(argument),
             gas_limit=2_000_000,
         )
     )
-    slot_1 = 1 if ecdsa == "disabled" or reached == "own_code" else 0
-    if reached == "own_code":
+    slot_1 = 1 if ecdsa == "disabled" or redelegates else 0
+    if redelegates:
         after = Account(
             code=ECDSA_DISABLED + new_delegate,
             storage={1: slot_1, 2: 1, 3: 1},
@@ -340,71 +368,163 @@ def test_the_last_pending_delegation_is_written(
     )
 
 
-def test_gas_cost(state_test: StateTestFiller, pre: Alloc, fork: Fork) -> None:
-    """Charge the instruction's fixed cost."""
-    wallet = pre.deploy_contract(
-        code=CodeGasMeasure(
-            code=Op.SETSELFDELEGATE(Op.CALLDATALOAD(0)),
-            overhead_cost=Op.CALLDATALOAD(0).gas_cost(fork),
-            extra_stack_items=1,
-            sstore_key=1,
-        )
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "cold_delegate",
+        "warm_delegate",
+        "zero_address",
+        "already_disabled",
+        "second_in_the_transaction",
+    ],
+)
+def test_gas_cost(
+    blockchain_test: BlockchainTestFiller, pre: Alloc, fork: Fork, shape: str
+) -> None:
+    """Charge the instruction's fixed cost on every execution of it."""
+    measured: Bytecode = CodeGasMeasure(
+        code=Op.SETSELFDELEGATE(Op.CALLDATALOAD(0)),
+        overhead_cost=Op.CALLDATALOAD(0).gas_cost(fork),
+        extra_stack_items=1,
+        sstore_key=1,
     )
+    earlier = pre.deploy_contract(code=Op.INVALID)
+    if shape == "second_in_the_transaction":
+        measured = Op.POP(Op.SETSELFDELEGATE(earlier)) + measured
+    wallet = pre.deploy_contract(code=measured)
     account = pre.fund_eoa(delegation=wallet)
     new_delegate = pre.deploy_contract(code=Op.STOP)
-    tx = Transaction(
-        sender=pre.fund_eoa(),
-        to=account,
-        data=word(new_delegate),
-        gas_limit=500_000,
+    relayer = pre.fund_eoa()
+    txs = []
+    if shape == "already_disabled":
+        txs.append(
+            Transaction(
+                sender=relayer,
+                to=account,
+                data=word(wallet),
+                gas_limit=500_000,
+            )
+        )
+    txs.append(
+        Transaction(
+            sender=relayer,
+            to=account,
+            data=word(b"" if shape == "zero_address" else new_delegate),
+            gas_limit=500_000,
+            access_list=[AccessList(address=new_delegate, storage_keys=[])]
+            if shape == "warm_delegate"
+            else None,
+        )
     )
-    state_test(
+    if shape == "zero_address":
+        code = ECDSA_ENABLED + wallet
+    else:
+        code = ECDSA_DISABLED + new_delegate
+    blockchain_test(
         pre=pre,
-        tx=tx,
+        blocks=[Block(txs=txs)],
         post={
-            account: Account(
-                code=ECDSA_DISABLED + new_delegate,
-                storage={1: SETSELFDELEGATE_GAS},
-            ),
+            account: Account(code=code, storage={1: SETSELFDELEGATE_GAS}),
         },
     )
 
 
+@pytest.mark.parametrize("initcode", ["runs_the_instruction", "control"])
+def test_halts_in_an_account_under_construction(
+    state_test: StateTestFiller, pre: Alloc, initcode: str
+) -> None:
+    """Halt in initcode: an account under construction has no delegation."""
+    if initcode == "control":
+        creation = Op.POP(Op.ADDRESS) + Op.STOP
+    else:
+        creation = Op.SETSELFDELEGATE(Op.ADDRESS) + Op.STOP
+    factory = pre.deploy_contract(
+        code=Op.MSTORE(0, Op.CALLDATALOAD(0))
+        + Op.MSTORE(0, Op.CREATE(0, 0, len(creation)))
+        + Op.RETURN(0, 32)
+    )
+    created = compute_create_address(address=factory, nonce=1)
+    storage = Storage()
+    caller = pre.deploy_contract(
+        code=Op.MSTORE(0, Op.CALLDATALOAD(0))
+        + Op.SSTORE(
+            storage.store_next(1, "factory returns"),
+            # Not all the gas: a halt burns what the creation was given.
+            Op.CALL(
+                gas=300_000,
+                address=factory,
+                args_size=32,
+                ret_offset=32,
+                ret_size=32,
+            ),
+        )
+        + Op.SSTORE(
+            storage.store_next(
+                created if initcode == "control" else 0, "created"
+            ),
+            Op.MLOAD(32),
+        )
+    )
+    tx = Transaction(
+        sender=pre.fund_eoa(),
+        to=caller,
+        data=bytes(creation).ljust(32, b"\0"),
+        gas_limit=1_000_000,
+    )
+    state_test(pre=pre, tx=tx, post={caller: Account(storage=storage)})
+
+
+@pytest.mark.parametrize("retired", [True, False])
 @pytest.mark.parametrize("clear", [False, True])
 def test_disabled_key_authorizes_no_delegation(
-    blockchain_test: BlockchainTestFiller, pre: Alloc, clear: bool
+    blockchain_test: BlockchainTestFiller,
+    pre: Alloc,
+    clear: bool,
+    retired: bool,
 ) -> None:
     """
     Skip an EIP-7702 authorization signed by an account whose delegation
     is ECDSA-disabled, also one that would clear the delegation, and let
-    the account's code redelegate it.
+    the account's code redelegate it. The same authorization applies
+    while the key is not retired.
     """
     wallet = pre.deploy_contract(code=WALLET)
     other = pre.deploy_contract(code=Op.STOP)
+    last = pre.deploy_contract(code=Op.INVALID)
     account = pre.fund_eoa(delegation=wallet)
     relayer = pre.fund_eoa()
-    disable = Transaction(
-        sender=relayer, to=account, data=word(wallet), gas_limit=200_000
-    )
-    authorize = Transaction(
-        sender=relayer,
-        to=other,
-        gas_limit=200_000,
-        authorization_list=[
-            AuthorizationTuple(
-                address=0 if clear else other, nonce=1, signer=account
+    txs = []
+    if retired:
+        txs.append(
+            Transaction(
+                sender=relayer,
+                to=account,
+                data=word(wallet),
+                gas_limit=200_000,
             )
-        ],
+        )
+    txs.append(
+        Transaction(
+            sender=relayer,
+            to=other,
+            gas_limit=200_000,
+            authorization_list=[
+                AuthorizationTuple(
+                    address=0 if clear else other, nonce=1, signer=account
+                )
+            ],
+        )
     )
-    redelegate = Transaction(
-        sender=relayer, to=account, data=word(wallet), gas_limit=200_000
-    )
-    blockchain_test(
-        pre=pre,
-        blocks=[Block(txs=[disable, authorize, redelegate])],
-        post={
-            account: Account(
-                code=ECDSA_DISABLED + wallet, nonce=1, storage={1: 1}
-            ),
-        },
-    )
+    if retired:
+        txs.append(
+            Transaction(
+                sender=relayer,
+                to=account,
+                data=word(last),
+                gas_limit=200_000,
+            )
+        )
+        after = Account(code=ECDSA_DISABLED + last, nonce=1, storage={1: 1})
+    else:
+        after = Account(code=b"" if clear else ECDSA_ENABLED + other, nonce=2)
+    blockchain_test(pre=pre, blocks=[Block(txs=txs)], post={account: after})
