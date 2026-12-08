@@ -125,8 +125,10 @@ def test_a_client_without_the_method_builds_from_its_pool(
     assert client.built_from_pool
     ((how, parent, attributes),) = client.asked
     assert (how, parent) == ("pool", Hash(1))
-    assert int(attributes.timestamp) == 1_000
-    assert attributes.suggested_fee_recipient == Address(1)
+    # The pool is asked for the block the given transactions were for.
+    given = head_client(monkeypatch)
+    given.advance_head(1_000, [A], Address(1))
+    assert attributes == given.asked[0][2]
 
 
 def test_no_transactions_given_means_the_pool(
