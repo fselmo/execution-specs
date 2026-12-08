@@ -29,7 +29,7 @@ HEAD = 988
 ENV = Environment(timestamp=HEAD + 12)
 
 
-NO_STATIC_RULES = StaticRules(decided=frozenset(), broken=lambda _: [])
+NO_STATIC_RULES = StaticRules(rules=frozenset({"A_RULE"}), judge=lambda _: {})
 
 
 def transaction(key: int, **fields: Any) -> Transaction:
@@ -508,17 +508,24 @@ SHAPE = "A_STATIC_RULE"
 OTHER = "ANOTHER_STATIC_RULE"
 
 
-def breaking(*keys_and_rules: Any) -> StaticRules:
-    """Return static rules that the sender with each key breaks as given."""
+def breaking(*keys_and_rules: Any, undecided: Any = ()) -> StaticRules:
+    """
+    Return a rule set of three rules whose judge decides `SHAPE` and
+    `OTHER`, broken by the sender with each key as given, and decides
+    nothing for the senders with the `undecided` keys.
+    """
     by_sender = {
         EOA(key=key, nonce=0): list(rules) for key, rules in keys_and_rules
     }
-    return StaticRules(
-        decided=frozenset({SHAPE, OTHER}),
-        broken=lambda tx: by_sender[tx.sender]
-        if tx.sender in by_sender
-        else [],
-    )
+    silent = {EOA(key=key, nonce=0) for key in undecided}
+
+    def judge(tx: Any) -> Any:
+        if tx.sender in silent:
+            return {}
+        broken = by_sender[tx.sender] if tx.sender in by_sender else []
+        return {rule: rule in broken for rule in {SHAPE, OTHER, *broken}}
+
+    return StaticRules(rules=frozenset({SHAPE, OTHER, "A_RULE"}), judge=judge)
 
 
 def judged(static: Any, rules: List[str], absent: bool = True) -> Any:
@@ -553,8 +560,11 @@ def test_static_rules_judge_every_expectation(spec: Any) -> None:
         (breaking((2, [SHAPE, OTHER])), [SHAPE], True, "does not name"),
         (breaking(), [SHAPE], True, "breaks none of the rules"),
         (breaking(), [SHAPE, OTHER], True, "breaks none of the rules"),
-        (breaking((2, ["A_TYPO"])), ["A_TYPO"], True, "not list as decided"),
+        (breaking((2, ["A_TYPO"])), [SHAPE], True, "does not have"),
     ]
+    # A judge that decides nothing for a transaction leaves it to the
+    # author, whatever the test names.
+    assert judged(breaking(undecided=[2]), [SHAPE]) == dict(author=2)
     for static, rules, absent, message in refusals:
         with pytest.raises(AssertionError, match=message):
             judged(static, rules, absent)
@@ -641,3 +651,101 @@ def test_static_rules_judge_a_single_transaction(spec: Any) -> None:
         source(True, breaking((2, [SHAPE])))
     with pytest.raises(AssertionError, match="breaks none of the rules"):
         source(False, breaking())
+
+
+def test_a_test_names_only_rules_of_its_rule_set(spec: Any) -> None:
+    """A misspelled rule would otherwise pass for one nothing decides."""
+    del spec
+    test = MempoolTest(
+        fork=Bogota,
+        pre=Alloc().with_genesis_accounts(),
+        tx=transaction(2),
+        broadcast=False,
+        rules=[SHAPE + "S"],
+        mempool_ruleset="a-ruleset",
+        mempool_static_rules=breaking(),
+    )
+    no_t8n: Any = None
+    with pytest.raises(AssertionError, match="a-ruleset does not have"):
+        test.make_mempool_test_fixture(no_t8n)
+
+
+def sources(steps: List[Any], static: StaticRules) -> Any:
+    """Fill `steps` and return how many expectations each source checked."""
+    test = MempoolTest(
+        fork=Bogota,
+        pre=Alloc(),
+        steps=steps,
+        rules=["A_RULE"],
+        mempool_static_rules=static,
+    )
+    no_t8n: Any = None
+    test._fixture_steps(no_t8n, Bogota, ENV, Alloc())
+    return test.info()["expectationSources"]
+
+
+def test_every_kind_of_expectation_is_counted(spec: Any) -> None:
+    """A group, a mined transaction and an invalid one each have a source."""
+    control, a, b = transaction(1), transaction(2), transaction(3)
+    grouped = [
+        Submit(txs=[control, a, b]),
+        Expect(pending=[control], at_most=[(1, [a, b])]),
+    ]
+    assert sources(grouped, NO_STATIC_RULES) == dict(author=3)
+    control, a, b = transaction(1), transaction(2), transaction(3)
+    mined = [
+        Submit(txs=[control, a, b]),
+        Expect(pending=[control], at_most=[(1, [a, b])]),
+        AdvanceHead(timestamp=HEAD + 12, txs=[a]),
+        Expect(pending=[control], not_pending=[a]),
+    ]
+    assert sources(mined, NO_STATIC_RULES) == {
+        "author": 3,
+        "execution-specification": 2,
+    }
+    # What the specification rejects needs no rule, and is not put to one.
+    control = transaction(1)
+    invalid = transaction(2, error=TransactionException.NONCE_MISMATCH_TOO_LOW)
+    refused = [
+        Submit(txs=[control, invalid]),
+        Expect(pending=[control], not_pending=[invalid]),
+    ]
+    assert sources(refused, breaking()) == {
+        "author": 1,
+        "execution-specification": 1,
+    }
+    del spec
+
+
+def test_a_pending_transaction_breaks_no_rule_after_a_head(spec: Any) -> None:
+    """The rules a transaction's fields decide do not change with the head."""
+    del spec
+    control, a = transaction(1), transaction(2)
+    steps = [
+        Submit(txs=[control, a]),
+        Expect(pending=[control]),
+        AdvanceHead(timestamp=HEAD + 12),
+        Expect(pending=[control, a]),
+    ]
+    with pytest.raises(AssertionError, match="expected pending breaks"):
+        sources(steps, breaking((2, [SHAPE])))
+
+
+def test_an_expectation_changes_only_after_something_happened(
+    spec: Any,
+) -> None:
+    """No client can hold a transaction and then not, with nothing between."""
+    del spec
+
+    def flips(between: List[Any], first_pending: bool) -> List[Any]:
+        control, a, late = transaction(1), transaction(2), transaction(3)
+        holds = Expect(pending=[control, a])
+        lacks = Expect(pending=[control], not_pending=[a])
+        ordered = [holds, lacks] if first_pending else [lacks, holds]
+        happened = [Submit(txs=[late])] if between else []
+        return [Submit(txs=[control, a]), ordered[0], *happened, ordered[1]]
+
+    for first_pending in (True, False):
+        with pytest.raises(AssertionError, match="no submission or head"):
+            sources(flips([], first_pending), NO_STATIC_RULES)
+        sources(flips([True], first_pending), NO_STATIC_RULES)

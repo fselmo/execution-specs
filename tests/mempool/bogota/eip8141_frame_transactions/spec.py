@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import List
+from typing import Dict
 
 from execution_testing import (
     FrameFlag,
@@ -20,7 +20,7 @@ __all__ = ["STATIC_RULES", "MempoolRule", "MempoolSpec", "ref_spec_8141"]
 class MempoolSpec:
     """Constants of the EIP-8141 public mempool rules."""
 
-    MAX_VERIFY_GAS = 100_000
+    MAX_VERIFY_GAS = Spec.MAX_VERIFY_GAS
     MAX_VERIFY_STATE_GAS = 500_000
 
 
@@ -84,9 +84,9 @@ class MempoolRule(StrEnum):
     """A transaction a new head invalidates is evicted."""
 
 
-def static_violations(tx: Transaction) -> List[MempoolRule]:
+def static_verdicts(tx: Transaction) -> Dict[str, bool]:
     """
-    Return the rules `tx` breaks that its frames alone decide: the
+    Return whether `tx` breaks each rule its frames alone decide: the
     "Structural Rules" 1, 2, 5, 6 and 8 of the EIP.
 
     Which frame sets the payer depends on execution, but a recognized
@@ -94,11 +94,16 @@ def static_violations(tx: Transaction) -> List[MempoolRule]:
     `expiry_verify`, an optional `deploy`, then `self_verify` or
     `only_verify` and `pay`. Flags are compared whole, so a frame of an
     atomic batch has no role. That a frame approving execution targets
-    the sender is not checked: such a transaction is invalid otherwise.
+    the sender is not checked: such a transaction is invalid otherwise,
+    as is one with two expiry verifier frames or a `VERIFY` frame in an
+    atomic batch.
+
+    Where the layout is not recognized, the frames do not say where the
+    prefix ends, so the rules over the prefix are left undecided.
     """
     frames = list(tx.frames or [])
     if not frames:
-        return []
+        return {}
 
     def has(index: int, mode: FrameMode, flags: int) -> bool:
         return (
@@ -124,31 +129,23 @@ def static_violations(tx: Transaction) -> List[MempoolRule]:
     ):
         end += 2
     else:
-        return [MempoolRule.PREFIX_SHAPE]
+        return {MempoolRule.PREFIX_SHAPE: True}
 
-    broken = []
-    if sum(int(f.gas_limit) for f in frames[:end]) > (
-        MempoolSpec.MAX_VERIFY_GAS
-    ):
-        broken.append(MempoolRule.VERIFY_GAS)
-    if sum(int(f.state_gas_limit) for f in frames[:end]) > (
-        MempoolSpec.MAX_VERIFY_STATE_GAS
-    ):
-        broken.append(MempoolRule.VERIFY_STATE_GAS)
-    if any(f.mode == FrameMode.VERIFY for f in frames[end:]):
-        broken.append(MempoolRule.VERIFY_AFTER_PREFIX)
-    return broken
+    prefix, body = frames[:end], frames[end:]
+    return {
+        MempoolRule.PREFIX_SHAPE: False,
+        MempoolRule.VERIFY_GAS: (
+            sum(int(f.gas_limit) for f in prefix) > MempoolSpec.MAX_VERIFY_GAS
+        ),
+        MempoolRule.VERIFY_STATE_GAS: (
+            sum(int(f.state_gas_limit) for f in prefix)
+            > MempoolSpec.MAX_VERIFY_STATE_GAS
+        ),
+        MempoolRule.VERIFY_AFTER_PREFIX: any(
+            f.mode == FrameMode.VERIFY for f in body
+        ),
+    }
 
 
-STATIC_RULES = StaticRules(
-    decided=frozenset(
-        {
-            MempoolRule.PREFIX_SHAPE,
-            MempoolRule.VERIFY_GAS,
-            MempoolRule.VERIFY_STATE_GAS,
-            MempoolRule.VERIFY_AFTER_PREFIX,
-        }
-    ),
-    broken=static_violations,
-)
-"""The rules of `public-mempool-v1` a transaction's fields decide."""
+STATIC_RULES = StaticRules(rules=frozenset(MempoolRule), judge=static_verdicts)
+"""`public-mempool-v1`: its rules, and a judge of those frames decide."""
