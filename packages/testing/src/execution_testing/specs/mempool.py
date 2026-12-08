@@ -204,7 +204,9 @@ class MempoolTest(BaseTest):
             f"the static rules decide {sorted(static.decided)}, and their "
             f"judge answered {verdict!r}"
         )
-        assert all(type(is_broken) is bool for is_broken in verdict.values())
+        assert all(
+            type(is_broken) is bool for is_broken in verdict.values()
+        ), f"the judge of the static rules answers True or False: {verdict!r}"
         broken = {rule for rule, is_broken in verdict.items() if is_broken}
         if pending:
             assert not broken, (
