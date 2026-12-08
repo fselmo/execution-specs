@@ -5,7 +5,6 @@ Tests of `SETSELFDELEGATE` and the ECDSA-disabled delegation of
 
 import pytest
 from execution_testing import (
-    AccessList,
     Account,
     Address,
     Alloc,
@@ -373,6 +372,7 @@ def test_the_last_pending_delegation_is_written(
     [
         "cold_delegate",
         "warm_delegate",
+        "current_delegate",
         "zero_address",
         "already_disabled",
         "second_in_the_transaction",
@@ -381,7 +381,10 @@ def test_the_last_pending_delegation_is_written(
 def test_gas_cost(
     blockchain_test: BlockchainTestFiller, pre: Alloc, fork: Fork, shape: str
 ) -> None:
-    """Charge the instruction's fixed cost on every execution of it."""
+    """
+    Charge the instruction's fixed cost on every execution of it. Slot 2
+    shows the shape was reached where the final code does not.
+    """
     measured: Bytecode = CodeGasMeasure(
         code=Op.SETSELFDELEGATE(Op.CALLDATALOAD(0)),
         overhead_cost=Op.CALLDATALOAD(0).gas_cost(fork),
@@ -389,53 +392,70 @@ def test_gas_cost(
         sstore_key=1,
     )
     earlier = pre.deploy_contract(code=Op.INVALID)
-    if shape == "second_in_the_transaction":
-        measured = Op.POP(Op.SETSELFDELEGATE(earlier)) + measured
+    reached = 0
+    if shape == "warm_delegate":
+        measured = Op.POP(Op.BALANCE(Op.CALLDATALOAD(0))) + measured
+    elif shape == "second_in_the_transaction":
+        measured = Op.SSTORE(2, Op.SETSELFDELEGATE(earlier)) + measured
+        reached = 1
     wallet = pre.deploy_contract(code=measured)
     account = pre.fund_eoa(delegation=wallet)
     new_delegate = pre.deploy_contract(code=Op.STOP)
     relayer = pre.fund_eoa()
     txs = []
     if shape == "already_disabled":
+        # Only the wallet the account is disabled to writes slot 2.
+        disabled_to = pre.deploy_contract(code=Op.SSTORE(2, 1) + measured)
+        reached = 1
         txs.append(
             Transaction(
                 sender=relayer,
                 to=account,
-                data=word(wallet),
+                data=word(disabled_to),
                 gas_limit=500_000,
             )
         )
+    argument = bytes(new_delegate)
+    if shape == "zero_address":
+        argument = b""
+    elif shape == "current_delegate":
+        argument = bytes(wallet)
     txs.append(
         Transaction(
             sender=relayer,
             to=account,
-            data=word(b"" if shape == "zero_address" else new_delegate),
+            data=word(argument),
             gas_limit=500_000,
-            access_list=[AccessList(address=new_delegate, storage_keys=[])]
-            if shape == "warm_delegate"
-            else None,
         )
     )
     if shape == "zero_address":
         code = ECDSA_ENABLED + wallet
     else:
-        code = ECDSA_DISABLED + new_delegate
+        code = ECDSA_DISABLED + argument
     blockchain_test(
         pre=pre,
         blocks=[Block(txs=txs)],
         post={
-            account: Account(code=code, storage={1: SETSELFDELEGATE_GAS}),
+            account: Account(
+                code=code, storage={1: SETSELFDELEGATE_GAS, 2: reached}
+            ),
         },
     )
 
 
 @pytest.mark.parametrize("initcode", ["runs_the_instruction", "control"])
 def test_halts_in_an_account_under_construction(
-    state_test: StateTestFiller, pre: Alloc, initcode: str
+    state_test: StateTestFiller, pre: Alloc, fork: Fork, initcode: str
 ) -> None:
-    """Halt in initcode: an account under construction has no delegation."""
+    """
+    Halt in initcode: an account under construction has no delegation.
+    The control spends more than the instruction is charged, so the
+    creation does not fail for gas.
+    """
     if initcode == "control":
-        creation = Op.POP(Op.ADDRESS) + Op.STOP
+        creation = sum(Op.POP(Op.EXTCODESIZE(0x1000 + i)) for i in range(4))
+        creation += Op.STOP
+        assert creation.gas_cost(fork) > SETSELFDELEGATE_GAS
     else:
         creation = Op.SETSELFDELEGATE(Op.ADDRESS) + Op.STOP
     factory = pre.deploy_contract(
