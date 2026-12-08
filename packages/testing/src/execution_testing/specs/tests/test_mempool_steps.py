@@ -29,7 +29,9 @@ HEAD = 988
 ENV = Environment(timestamp=HEAD + 12)
 
 
-NO_STATIC_RULES = StaticRules(rules=frozenset({"A_RULE"}), judge=lambda _: {})
+NO_STATIC_RULES = StaticRules(
+    rules=frozenset({"A_RULE"}), decided=frozenset(), judge=lambda _: {}
+)
 
 
 def transaction(key: int, **fields: Any) -> Transaction:
@@ -508,24 +510,27 @@ SHAPE = "A_STATIC_RULE"
 OTHER = "ANOTHER_STATIC_RULE"
 
 
-def breaking(*keys_and_rules: Any, undecided: Any = ()) -> StaticRules:
+def breaking(*keys_and_rules: Any, answer: Any = None) -> StaticRules:
     """
-    Return a rule set of three rules whose judge decides `SHAPE` and
-    `OTHER`, broken by the sender with each key as given, and decides
-    nothing for the senders with the `undecided` keys.
+    Return a rule set of three rules that decides `SHAPE` and `OTHER`,
+    broken by the sender with each key as given. Its judge returns
+    `answer` when one is given.
     """
     by_sender = {
         EOA(key=key, nonce=0): list(rules) for key, rules in keys_and_rules
     }
-    silent = {EOA(key=key, nonce=0) for key in undecided}
 
     def judge(tx: Any) -> Any:
-        if tx.sender in silent:
-            return {}
+        if answer is not None:
+            return answer
         broken = by_sender[tx.sender] if tx.sender in by_sender else []
-        return {rule: rule in broken for rule in {SHAPE, OTHER, *broken}}
+        return {rule: rule in broken for rule in (SHAPE, OTHER)}
 
-    return StaticRules(rules=frozenset({SHAPE, OTHER, "A_RULE"}), judge=judge)
+    return StaticRules(
+        rules=frozenset({SHAPE, OTHER, "A_RULE"}),
+        decided=frozenset({SHAPE, OTHER}),
+        judge=judge,
+    )
 
 
 def judged(static: Any, rules: List[str], absent: bool = True) -> Any:
@@ -560,14 +565,25 @@ def test_static_rules_judge_every_expectation(spec: Any) -> None:
         (breaking((2, [SHAPE, OTHER])), [SHAPE], True, "does not name"),
         (breaking(), [SHAPE], True, "breaks none of the rules"),
         (breaking(), [SHAPE, OTHER], True, "breaks none of the rules"),
-        (breaking((2, ["A_TYPO"])), [SHAPE], True, "does not have"),
     ]
-    # A judge that decides nothing for a transaction leaves it to the
-    # author, whatever the test names.
-    assert judged(breaking(undecided=[2]), [SHAPE]) == dict(author=2)
+    # A judge answers for exactly the rules it is said to decide: one
+    # that lost a rule would leave its absences to the author unseen.
+    kept = {SHAPE: False, OTHER: False}
+    for answer in ({}, {SHAPE: True}, kept | {"A_RULE": False}, [SHAPE]):
+        refusals.append(
+            (breaking(answer=answer), [SHAPE], True, "judge answered")
+        )
+    outside = StaticRules(
+        rules=frozenset({SHAPE}),
+        decided=frozenset({SHAPE, OTHER}),
+        judge=lambda _: kept,
+    )
+    refusals.append((outside, [SHAPE], True, "rule set does not have"))
     for static, rules, absent, message in refusals:
         with pytest.raises(AssertionError, match=message):
             judged(static, rules, absent)
+    with pytest.raises(AssertionError):
+        judged(breaking(answer={SHAPE: "no", OTHER: False}), [SHAPE])
 
 
 def test_a_bounded_group_breaks_no_static_rule(spec: Any) -> None:
@@ -631,11 +647,11 @@ def test_static_rules_judge_a_single_transaction(spec: Any) -> None:
     """One transaction and its outcome are held to the same rules."""
     del spec
 
-    def source(broadcast: bool, static: StaticRules) -> Any:
+    def source(broadcast: bool, static: StaticRules, **fields: Any) -> Any:
         test = MempoolTest(
             fork=Bogota,
             pre=Alloc().with_genesis_accounts(),
-            tx=transaction(2),
+            tx=transaction(2, **fields),
             broadcast=broadcast,
             rules=[SHAPE],
             mempool_ruleset="a-ruleset",
@@ -651,16 +667,32 @@ def test_static_rules_judge_a_single_transaction(spec: Any) -> None:
         source(True, breaking((2, [SHAPE])))
     with pytest.raises(AssertionError, match="breaks none of the rules"):
         source(False, breaking())
+    # What the specification rejects is its own, and is put to no rule.
+    invalid = TransactionException.NONCE_MISMATCH_TOO_LOW
+    assert source(False, breaking((2, [OTHER])), error=invalid) == {
+        "execution-specification": 1
+    }
 
 
-def test_a_test_names_only_rules_of_its_rule_set(spec: Any) -> None:
+@pytest.mark.parametrize("steps", [False, True])
+def test_a_test_names_only_rules_of_its_rule_set(
+    spec: Any, steps: bool
+) -> None:
     """A misspelled rule would otherwise pass for one nothing decides."""
     del spec
+    control, subject = transaction(1), transaction(2)
+    shape: Any = dict(tx=subject, broadcast=False)
+    if steps:
+        shape = dict(
+            steps=[
+                Submit(txs=[control, subject]),
+                Expect(pending=[control], not_pending=[subject]),
+            ]
+        )
     test = MempoolTest(
         fork=Bogota,
         pre=Alloc().with_genesis_accounts(),
-        tx=transaction(2),
-        broadcast=False,
+        **shape,
         rules=[SHAPE + "S"],
         mempool_ruleset="a-ruleset",
         mempool_static_rules=breaking(),
@@ -748,4 +780,22 @@ def test_an_expectation_changes_only_after_something_happened(
     for first_pending in (True, False):
         with pytest.raises(AssertionError, match="no submission or head"):
             sources(flips([], first_pending), NO_STATIC_RULES)
-        sources(flips([True], first_pending), NO_STATIC_RULES)
+        changed = flips([True], first_pending)
+        sources(changed, NO_STATIC_RULES)
+        # The same again is no flip, and the first one back still is.
+        sources([*changed, changed[-1]], NO_STATIC_RULES)
+        with pytest.raises(AssertionError, match="no submission or head"):
+            sources([*changed, changed[1]], NO_STATIC_RULES)
+
+
+def test_a_limit_names_only_valid_transactions(spec: Any) -> None:
+    """What may be pending is valid; what is not goes in `not_pending`."""
+    del spec
+    control, a = transaction(1), transaction(2)
+    bad = transaction(3, error=TransactionException.NONCE_MISMATCH_TOO_LOW)
+    steps = [
+        Submit(txs=[control, a, bad]),
+        Expect(pending=[control], at_most=[(1, [a, bad])]),
+    ]
+    with pytest.raises(AssertionError, match="a limit names must be valid"):
+        sources(steps, NO_STATIC_RULES)

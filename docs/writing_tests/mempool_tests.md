@@ -54,7 +54,7 @@ def test_sload_in_validation_prefix(
 - `broadcast`: whether the client must broadcast the transaction. A transaction with an `error` is never broadcast.
 - `rules`: IDs of the admission rules the test exercises, from the EIP directory's `MempoolRule`. A valid transaction that is not broadcast must name the rules it breaks.
 - `mempool_ruleset`: the versioned name of the admission rule set the expectation assumes. Optional: the `mempool_ruleset` fixture in `tests/mempool/conftest.py` provides it (`public-mempool-v1`). A tree for another rule set overrides the fixture in its own `conftest.py`. A test can also pass it, or parametrize `mempool_ruleset` to fill once per rule set; the test function then takes `mempool_ruleset` as an argument.
-- `mempool_static_rules`: the rule set as the fill knows it, a `StaticRules`: the IDs of all its rules, and a judge that says, for each rule a transaction's fields decide, whether the transaction breaks it. A test that names a rule the rule set does not have fails the fill. Optional in the same way: the fixture beside `mempool_ruleset` provides the EIP directory's `STATIC_RULES`. A fill without one fails.
+- `mempool_static_rules`: the rule set as the fill knows it, a `StaticRules`: the IDs of all its rules, the IDs of those a transaction's fields decide, and a judge that says whether a transaction breaks each of these. A test that names a rule the rule set does not have fails the fill, and so does a judge that answers for any other set of rules than the one it is said to decide. Optional in the same way: the fixture beside `mempool_ruleset` provides the EIP directory's `STATIC_RULES`. A fill without one fails.
 
 ## A test with steps
 

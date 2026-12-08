@@ -88,18 +88,20 @@ class Expect(_Step):
 @dataclass(frozen=True)
 class StaticRules:
     """
-    A rule set as the fill knows it: the IDs of all its rules, and a
-    judge of those a transaction's fields decide, with no state and no
-    execution.
+    A rule set as the fill knows it: the IDs of all its rules, those a
+    transaction's fields decide with no state and no execution, and a
+    judge of them.
     """
 
     rules: frozenset[str]
     """IDs of every rule of the rule set, which a test may name."""
+    decided: frozenset[str]
+    """IDs of the rules `judge` decides."""
     judge: Callable[[Transaction], Mapping[str, bool]]
     """
-    Return, for each rule the fields of a signed transaction decide,
-    whether the transaction breaks it. A rule left out is not decided
-    for that transaction.
+    Return whether a signed transaction breaks each rule in `decided`.
+    The fill fails on an answer for any other set of rules, so a rule
+    cannot drop out of the judge unseen.
     """
 
 
@@ -191,11 +193,18 @@ class MempoolTest(BaseTest):
         """
         static = self.mempool_static_rules
         assert static is not None
-        verdict = dict(static.judge(tx))
-        assert set(verdict) <= static.rules, (
-            f"the static rules judge {sorted(set(verdict) - static.rules)}, "
-            "which the rule set does not have"
+        verdict = static.judge(tx)
+        assert static.decided <= static.rules, (
+            f"the static rules decide {sorted(static.decided - static.rules)}"
+            ", which the rule set does not have"
         )
+        assert isinstance(verdict, Mapping) and (
+            set(verdict) == static.decided
+        ), (
+            f"the static rules decide {sorted(static.decided)}, and their "
+            f"judge answered {verdict!r}"
+        )
+        assert all(type(is_broken) is bool for is_broken in verdict.values())
         broken = {rule for rule, is_broken in verdict.items() if is_broken}
         if pending:
             assert not broken, (
@@ -207,7 +216,7 @@ class MempoolTest(BaseTest):
             f"{sorted(broken - set(self.rules))}, which the test does not "
             "name"
         )
-        if set(self.rules) <= set(verdict):
+        if set(self.rules) <= static.decided:
             assert broken, (
                 "a transaction expected absent breaks none of the rules "
                 "the test names, and its fields decide all of them"
@@ -552,6 +561,9 @@ class MempoolTest(BaseTest):
                     for tx in group:
                         assert id(tx) not in mined_ids, (
                             "a limit names no transaction a block took"
+                        )
+                        assert tx.error is None, (
+                            "a transaction a limit names must be valid"
                         )
                 for tx in [*step.not_pending, *bounded]:
                     in_pool(tx)
