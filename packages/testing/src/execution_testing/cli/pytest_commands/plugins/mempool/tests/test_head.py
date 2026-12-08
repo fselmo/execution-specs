@@ -16,14 +16,19 @@ A, B = Bytes(b"\x06a"), Bytes(b"\x06b")
 POOLED = [Bytes(b"\x02pooled")]
 
 
-def built(transactions: List[Bytes]) -> Any:
+BLOB_HASHES = [Hash(0x0B)]
+REQUESTS = [Bytes(b"\x00request")]
+
+
+def built(transactions: List[Bytes], extras: bool = False) -> Any:
     """Return what a client answers with a block of `transactions`."""
+    bundle = SimpleNamespace(blob_versioned_hashes=lambda: BLOB_HASHES)
     return SimpleNamespace(
         execution_payload=SimpleNamespace(
             block_hash=Hash(7), transactions=list(transactions)
         ),
-        blobs_bundle=None,
-        execution_requests=None,
+        blobs_bundle=bundle if extras else None,
+        execution_requests=REQUESTS if extras else None,
     )
 
 
@@ -31,6 +36,7 @@ def head_client(
     monkeypatch: pytest.MonkeyPatch,
     testing_error: Optional[JSONRPCError] = None,
     verdict: PayloadStatusEnum = PayloadStatusEnum.VALID,
+    extras: bool = False,
 ) -> Any:
     """Return a `PoolClient` with no container that records its calls."""
     client: Any = PoolClient.__new__(PoolClient)
@@ -39,13 +45,15 @@ def head_client(
     client.built_from_pool = False
     client.asked = []
     client.heads = []
+    client.payloads = []
     head = dict(hash=str(Hash(1)), gasLimit="0x64", slotNumber="0x5")
     client.eth = SimpleNamespace(get_block_by_number=lambda _: head)
-    client.engine = SimpleNamespace(
-        new_payload=lambda *_, **__: SimpleNamespace(
-            status=verdict, validation_error="said so"
-        )
-    )
+
+    def new_payload(*arguments: Any, **named: Any) -> Any:
+        client.payloads.append((arguments, named))
+        return SimpleNamespace(status=verdict, validation_error="said so")
+
+    client.engine = SimpleNamespace(new_payload=new_payload)
     client._set_head = client.heads.append
     client._build_from_pool = lambda parent, attributes: (
         client.asked.append(("pool", parent, attributes)) or built(POOLED)
@@ -67,7 +75,7 @@ def head_client(
             if testing_error is not None:
                 raise testing_error
             client.asked.append(("given", parent, attributes))
-            return built(transactions)
+            return built(transactions, extras)
 
     monkeypatch.setattr(harness, "TestingRPC", Testing)
     return client
@@ -86,7 +94,25 @@ def test_a_block_is_built_from_the_transactions_given(
     assert int(attributes.timestamp) == 1_000
     assert attributes.suggested_fee_recipient == fees
     assert int(attributes.slot_number) == 6
+    assert int(attributes.target_gas_limit) == 0x64
     assert client.heads == [Hash(7)]
+    # The client is given back its own block, by this fork's method.
+    (((payload, beacon_root), named),) = client.payloads
+    assert payload.block_hash == Hash(7)
+    assert beacon_root == attributes.parent_beacon_block_root
+    assert beacon_root is not None
+    assert named == dict(version=5)
+
+
+def test_a_block_goes_back_with_all_the_client_built(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blob hashes and requests are passed on in the method's order."""
+    client = head_client(monkeypatch, extras=True)
+    client.advance_head(1_000, [A], Address(1))
+    (((_, hashes, beacon_root, requests), _),) = client.payloads
+    assert hashes == BLOB_HASHES and requests == REQUESTS
+    assert beacon_root is not None
 
 
 def test_a_client_without_the_method_builds_from_its_pool(
@@ -97,7 +123,9 @@ def test_a_client_without_the_method_builds_from_its_pool(
     client = head_client(monkeypatch, testing_error=missing)
     assert client.advance_head(1_000, [A], Address(1)) == POOLED
     assert client.built_from_pool
-    assert [how for how, _, _ in client.asked] == ["pool"]
+    assert [(how, parent) for how, parent, _ in client.asked] == [
+        ("pool", Hash(1))
+    ]
 
 
 def test_no_transactions_given_means_the_pool(

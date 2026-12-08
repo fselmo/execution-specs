@@ -209,11 +209,20 @@ def mempool_fixtures(directory: Optional[Path]) -> Dict[str, MempoolFixture]:
         if not isinstance(content, dict):
             continue
         for name, raw in content.items():
-            if not isinstance(raw, dict) or (
-                raw.get("_info", {}).get("fixture-format")
-                != MempoolFixture.format_name
-            ):
-                # Not a mempool fixture: another format's, or an index.
+            if not isinstance(raw, dict):
+                continue
+            info = raw.get("_info")
+            fixture_format = (
+                info.get("fixture-format") if isinstance(info, dict) else None
+            )
+            if fixture_format != MempoolFixture.format_name:
+                # Another format's fixture, or an index. Not one of ours
+                # that lost its format: that would be a test not run.
+                if "mempoolRuleset" in raw:
+                    raise pytest.UsageError(
+                        f"{fixture_id(name)} in {path} has a mempool rule "
+                        f"set and the format {fixture_format!r}"
+                    )
                 continue
             short = fixture_id(name)
             if short in found:
