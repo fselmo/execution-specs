@@ -657,6 +657,25 @@ class BuiltBlock(CamelModel):
         self, *, include_receipts: bool = True
     ) -> FixtureBlock | InvalidFixtureBlock:
         """Get a FixtureBlockBase from the built block."""
+        receipts: List[FixtureTransactionReceipt] | None = None
+        if self.result.receipts and include_receipts:
+            # The transition tool reports a receipt for each transaction it
+            # did not reject, in block order.
+            rejected = {
+                int(rejected_tx.index)
+                for rejected_tx in self.result.rejected_transactions
+            }
+            executed = [
+                tx
+                for tx_index, tx in enumerate(self.txs)
+                if tx_index not in rejected
+            ]
+            receipts = [
+                FixtureTransactionReceipt.from_transaction_receipt(receipt, tx)
+                for tx, receipt in zip(
+                    executed, self.result.receipts, strict=True
+                )
+            ]
         fixture_block = FixtureBlockBase(
             header=self.header,
             txs=[FixtureTransaction.from_transaction(tx) for tx in self.txs],
@@ -668,16 +687,7 @@ class BuiltBlock(CamelModel):
                 if self.withdrawals is not None
                 else None
             ),
-            receipts=(
-                [
-                    FixtureTransactionReceipt.from_transaction_receipt(
-                        r, self.txs[i]
-                    )
-                    for i, r in enumerate(self.result.receipts)
-                ]
-                if self.result.receipts and include_receipts
-                else None
-            ),
+            receipts=receipts,
             block_access_list=self.block_access_list
             if self.block_access_list
             else None,
