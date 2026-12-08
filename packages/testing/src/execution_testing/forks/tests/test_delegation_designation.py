@@ -65,9 +65,9 @@ def test_delegation_designations_start_at_prague() -> None:
 
 
 @pytest.mark.parametrize("designation", list(DelegationDesignation), ids=str)
-def test_designate_and_parse(designation: DelegationDesignation) -> None:
+def test_designate(designation: DelegationDesignation) -> None:
     """
-    `designate` builds the code `from_code` parses back, and the member
+    `designate` writes the prefix followed by the delegate, and the member
     compares and concatenates as the prefix bytes.
     """
     delegate = Address(0x1234)
@@ -75,25 +75,6 @@ def test_designate_and_parse(designation: DelegationDesignation) -> None:
     assert code == bytes(designation) + bytes(delegate)
     assert code == designation + delegate
     assert DelegationDesignation(bytes(designation)) is designation
-    assert DelegationDesignation.from_code(code) == (designation, delegate)
-
-
-@pytest.mark.parametrize(
-    "code",
-    [
-        pytest.param(b"", id="empty"),
-        pytest.param(
-            DelegationDesignation.ECDSA_ENABLED + bytes(19), id="too_short"
-        ),
-        pytest.param(
-            DelegationDesignation.ECDSA_ENABLED + bytes(21), id="too_long"
-        ),
-        pytest.param(b"\xef\x01\xff" + bytes(20), id="unknown_prefix"),
-    ],
-)
-def test_from_code_rejects_other_code(code: bytes) -> None:
-    """`from_code` returns `None` for code that does not delegate."""
-    assert DelegationDesignation.from_code(code) is None
 
 
 def test_designation_id() -> None:
