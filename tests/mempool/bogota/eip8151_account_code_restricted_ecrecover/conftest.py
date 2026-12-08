@@ -1,5 +1,7 @@
 """Pytest fixtures of these mempool tests."""
 
+from dataclasses import replace
+
 import pytest
 from execution_testing import StaticRules
 
@@ -10,7 +12,6 @@ from .spec import MempoolRule
 @pytest.fixture
 def mempool_static_rules() -> StaticRules:
     """Return the rule set with the rules this EIP would add to it."""
-    return StaticRules(
-        rules=STATIC_RULES.rules | frozenset(MempoolRule),
-        judge=STATIC_RULES.judge,
+    return replace(
+        STATIC_RULES, rules=STATIC_RULES.rules | frozenset(MempoolRule)
     )
