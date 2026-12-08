@@ -12,29 +12,37 @@ Implementations of the EVM system related instructions.
 """
 
 from dataclasses import dataclass
-from typing import final
+from typing import Optional, final
 
 from ethereum_types.bytes import Bytes
 from ethereum_types.numeric import U256, Uint
 
-from ethereum.state import Address
+from ethereum.crypto.hash import Hash32
+from ethereum.state import EMPTY_CODE_HASH, Address
 from ethereum.utils.numeric import ceil32
 
 from ...fork_types import ExecutionGas, StateGas
 from ...state_tracker import (
     account_deployable,
     get_account,
+    get_account_optional,
     get_code,
+    get_pending_code_hash,
     increment_nonce,
     is_account_alive,
     move_ether,
+    set_pending_code_hash,
 )
+from ...system_contracts import SYSTEM_CONTRACTS
 from ...utils.address import (
     compute_contract_address,
     compute_create2_contract_address,
     to_address_masked,
 )
-from ...vm.eoa_delegation import calculate_delegation_cost
+from ...vm.eoa_delegation import (
+    calculate_delegation_cost,
+    get_delegated_code_address,
+)
 from .. import (
     CALL_SUCCESS,
     Evm,
@@ -43,6 +51,8 @@ from .. import (
     is_pure_context,
 )
 from ..exceptions import (
+    CodeChangeInDelegatedContext,
+    CodeChangeInSystemContract,
     InvalidInPureContext,
     OutOfGasError,
     Revert,
@@ -65,7 +75,10 @@ from ..gas import (
     withhold_create_gas,
 )
 from ..memory import memory_read_bytes, memory_write
-from ..precompiled_contracts.mapping import PRE_COMPILED_CONTRACTS
+from ..precompiled_contracts.mapping import (
+    PRE_COMPILED_CONTRACTS,
+    STATE_READING_PRE_COMPILED_CONTRACTS,
+)
 from ..stack import pop, push
 
 
@@ -169,6 +182,7 @@ def generic_create(
         disable_precompiles=False,
         # Code
         code_address=None,
+        code_hash=None,
         code=init_code,
         valid_jump_destinations=get_valid_jump_destinations(init_code),
         # Machine State
@@ -373,6 +387,7 @@ class GenericCall:
     caller: Address
     to: Address
     code_address: Address
+    code_hash: Hash32
     should_transfer_value: bool
     is_staticcall: bool
     memory_input_start_position: U256
@@ -453,6 +468,7 @@ def generic_call(evm: Evm, params: GenericCall) -> None:
         disable_precompiles=params.disable_precompiles,
         # Code
         code_address=params.code_address,
+        code_hash=params.code_hash,
         code=params.code,
         valid_jump_destinations=get_valid_jump_destinations(params.code),
         # Machine State
@@ -607,6 +623,7 @@ def call(evm: Evm) -> None:
             caller=evm.current_target,
             to=to,
             code_address=code_address,
+            code_hash=code_hash,
             should_transfer_value=True,
             is_staticcall=False,
             memory_input_start_position=memory_input_start_position,
@@ -719,6 +736,7 @@ def callcode(evm: Evm) -> None:
             caller=evm.current_target,
             to=to,
             code_address=code_address,
+            code_hash=code_hash,
             should_transfer_value=True,
             is_staticcall=False,
             memory_input_start_position=memory_input_start_position,
@@ -810,6 +828,97 @@ def selfdestruct(evm: Evm) -> None:
     pass
 
 
+def setcodefrom(evm: Evm) -> None:
+    """
+    Record a deferred code hash adoption for the current account from `source`.
+
+    Halts exceptionally before charging `SETCODEFROM_SOURCE_GAS` in a static
+    context, on a system contract, or when the executing frame's code does not
+    match the current account's own code (regular code, EIP-7702 delegate
+    code, or the account's own creation initcode).
+
+    If `source` exists, holds non-empty regular code not starting with `0xEF`,
+    and was not created in the current transaction, records `source.code_hash`
+    as pending and pushes `1`; otherwise pushes `0`. Pending hashes are
+    written when the top-level frame (or contract creation) ends successfully.
+
+    See [EIP-8298].
+
+    [EIP-8298]: https://eips.ethereum.org/EIPS/eip-8298
+    """
+    if evm.is_static:
+        raise WriteInStaticContext
+    if evm.current_target in SYSTEM_CONTRACTS:
+        raise CodeChangeInSystemContract
+
+    tx_state = evm.tx_env.state
+    current_account = get_account(tx_state, evm.current_target)
+    if current_account.code_hash == EMPTY_CODE_HASH:
+        # Empty-code accounts may adopt only from their own creation frame.
+        if evm.code_address is not None:
+            raise CodeChangeInDelegatedContext
+    else:
+        current_code = get_code(tx_state, current_account.code_hash)
+        delegated_address = get_delegated_code_address(current_code)
+        if delegated_address is not None:
+            expected_code_hash = get_account(
+                tx_state, delegated_address
+            ).code_hash
+        else:
+            expected_code_hash = current_account.code_hash
+        if evm.code_hash != expected_code_hash:
+            raise CodeChangeInDelegatedContext
+
+    # STACK
+    source = to_address_masked(pop(evm.stack))
+
+    # GAS (STATE-INDEPENDENT)
+    # Looking `source` up and inspecting its code is paid on every attempt,
+    # before `source` is accessed.
+    is_cold_access = source not in evm.accessed_addresses
+    if is_cold_access:
+        access_gas_cost = GasCosts.COLD_ACCOUNT_ACCESS
+    else:
+        access_gas_cost = GasCosts.WARM_ACCESS
+    access_gas_cost += GasCosts.WARM_ACCESS
+    charge_gas(evm, access_gas_cost)
+
+    # STATE ACCESS (STATE-DEPENDENT GAS)
+    # A valid `source` also pays to compare `source.code_hash` with the
+    # pending code hash (if any) or the current account's code hash, and
+    # pays `ACCOUNT_WRITE` when they differ.
+    if is_cold_access:
+        evm.accessed_addresses.add(source)
+
+    source_account = get_account_optional(tx_state, source)
+    success = U256(0)
+    new_code_hash: Optional[Hash32] = None
+    if (
+        source_account is not None
+        and source_account.code_hash != EMPTY_CODE_HASH
+        and get_code(tx_state, source_account.code_hash)[0] != 0xEF
+        and source not in tx_state.created_accounts
+    ):
+        success = U256(1)
+        charge_gas(evm, GasCosts.WARM_ACCESS)
+        replaced_code_hash = get_pending_code_hash(
+            tx_state, evm.current_target
+        )
+        if replaced_code_hash is None:
+            replaced_code_hash = current_account.code_hash
+        if replaced_code_hash != source_account.code_hash:
+            charge_gas(evm, GasCosts.ACCOUNT_WRITE)
+            new_code_hash = source_account.code_hash
+
+    # OPERATION
+    if new_code_hash is not None:
+        set_pending_code_hash(tx_state, evm.current_target, new_code_hash)
+    push(evm.stack, success)
+
+    # PROGRAM COUNTER
+    evm.pc += Uint(1)
+
+
 def delegatecall(evm: Evm) -> None:
     """
     Message-call into an account.
@@ -895,6 +1004,7 @@ def delegatecall(evm: Evm) -> None:
             caller=evm.caller,
             to=evm.current_target,
             code_address=code_address,
+            code_hash=code_hash,
             should_transfer_value=False,
             is_staticcall=False,
             memory_input_start_position=memory_input_start_position,
@@ -928,9 +1038,13 @@ def staticcall(evm: Evm) -> None:
     memory_output_start_position = pop(evm.stack)
     memory_output_size = pop(evm.stack)
 
-    # A verifier in the pure context may call nothing but a precompile.
-    if to not in PRE_COMPILED_CONTRACTS and is_pure_context(evm.tx_env):
-        raise InvalidInPureContext("call to a non-precompile")
+    # A verifier in the pure context may call nothing but a precompile,
+    # and no precompile that reads state.
+    if is_pure_context(evm.tx_env):
+        if to not in PRE_COMPILED_CONTRACTS:
+            raise InvalidInPureContext("call to a non-precompile")
+        if to in STATE_READING_PRE_COMPILED_CONTRACTS:
+            raise InvalidInPureContext("call to a state-reading precompile")
 
     # GAS (STATE-INDEPENDENT)
     # Price what is computable without touching state, and check it is
@@ -999,6 +1113,7 @@ def staticcall(evm: Evm) -> None:
             caller=evm.current_target,
             to=to,
             code_address=code_address,
+            code_hash=code_hash,
             should_transfer_value=True,
             is_staticcall=True,
             memory_input_start_position=memory_input_start_position,

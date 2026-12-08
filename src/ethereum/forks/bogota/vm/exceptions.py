@@ -98,6 +98,32 @@ class WriteInStaticContext(ExceptionalHalt):
     pass
 
 
+class CodeChangeInSystemContract(ExceptionalHalt):
+    """
+    Raised when an attempt is made to replace the code of a system contract.
+    """
+
+    pass
+
+
+class CodeChangeInDelegatedContext(ExceptionalHalt):
+    """
+    Raised when `SETCODEFROM` executes code other than the current account's
+    own code (regular code, EIP-7702 delegate code, or its own initcode).
+    """
+
+    pass
+
+
+class CodeAdoptionWithReturnData(ExceptionalHalt):
+    """
+    Raised when contract creation finishes with both a pending `SETCODEFROM`
+    code hash and non-empty initcode return data (EIP-8298).
+    """
+
+    pass
+
+
 class OutOfBoundsRead(ExceptionalHalt):
     """
     Raised when an attempt was made to read data beyond the
@@ -152,7 +178,8 @@ class InvalidInPureContext(ExceptionalHalt):
     """
     Raised when a proof frame's verifier, running in the pure context,
     executes an instruction the pure context does not admit, or calls an
-    account other than an active precompile.
+    account other than an active precompile, or a precompile that reads
+    state.
     """
 
     pass

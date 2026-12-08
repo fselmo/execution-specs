@@ -81,6 +81,10 @@ class TransactionState:
     ``storage_reads`` and ``account_reads`` are shared references
     that survive rollback (reads from failed calls still appear in the
     Block Access List).
+
+    ``accounts_with_adopted_code`` holds the accounts whose code hash was
+    last set by ``SETCODEFROM``, which the Block Access List records as a
+    hash rather than as bytecode.
     """
 
     parent: BlockState
@@ -94,6 +98,9 @@ class TransactionState:
     )
     code_writes: Dict[Hash32, Bytes] = field(default_factory=dict)
     created_accounts: Set[Address] = field(default_factory=set)
+    accounts_with_adopted_code: Set[Address] = field(default_factory=set)
+    # Deferred EIP-8298 SETCODEFROM hashes pending top-level/create commit.
+    pending_code_hashes: Dict[Address, Hash32] = field(default_factory=dict)
     storage_clears: Set[Address] = field(default_factory=set)
     transient_storage: Dict[Tuple[Address, Bytes32], U256] = field(
         default_factory=dict
@@ -728,6 +735,70 @@ def set_code(
     modify_state(tx_state, address, write_code_hash)
 
 
+def adopt_code(
+    tx_state: TransactionState, address: Address, code_hash: Hash32
+) -> None:
+    """
+    Point the account at `address` to existing code by its `code_hash`, as
+    [`SETCODEFROM`] does.
+
+    The bytecode is already stored, so only the code hash is written. The
+    account is remembered so that the Block Access List records the change
+    as the code hash instead of the bytecode.
+
+    [`SETCODEFROM`]: ref:ethereum.forks.bogota.vm.instructions.system.setcodefrom
+    """  # noqa: E501
+
+    def write_code_hash(account: Account) -> None:
+        account.code_hash = code_hash
+
+    modify_state(tx_state, address, write_code_hash)
+    tx_state.accounts_with_adopted_code.add(address)
+
+
+def get_pending_code_hash(
+    tx_state: TransactionState, address: Address
+) -> Optional[Hash32]:
+    """Return the pending `SETCODEFROM` code hash for `address`, if any."""
+    return tx_state.pending_code_hashes.get(address)
+
+
+def set_pending_code_hash(
+    tx_state: TransactionState, address: Address, code_hash: Hash32
+) -> None:
+    """Record a deferred `SETCODEFROM` code hash for `address`."""
+    tx_state.pending_code_hashes[address] = code_hash
+
+
+def commit_pending_code_hash(
+    tx_state: TransactionState, address: Address
+) -> None:
+    """
+    Write and clear the pending `SETCODEFROM` code hash for `address`.
+
+    Called when contract creation completes for `address`. Callers must only
+    invoke this when `address` is a newly created (empty-code) account with a
+    recorded pending code hash, so the adopted hash always differs from
+    `EMPTY_CODE_HASH`.
+    """
+    pending = tx_state.pending_code_hashes.pop(address)
+    adopt_code(tx_state, address, pending)
+
+
+def commit_all_pending_code_hashes(tx_state: TransactionState) -> None:
+    """
+    Write and clear every pending `SETCODEFROM` code hash in `tx_state`.
+
+    Called when a top-level frame ends successfully (the frame of a regular
+    transaction, each frame of an EIP-8141 frame transaction, or a protocol
+    system call).
+    """
+    for address, pending in list(tx_state.pending_code_hashes.items()):
+        if get_account(tx_state, address).code_hash != pending:
+            adopt_code(tx_state, address, pending)
+    tx_state.pending_code_hashes.clear()
+
+
 # -- Snapshot / Rollback ---------------------------------------------------
 
 
@@ -759,6 +830,8 @@ def copy_tx_state(tx_state: TransactionState) -> TransactionState:
         },
         code_writes=dict(tx_state.code_writes),
         created_accounts=tx_state.created_accounts,
+        accounts_with_adopted_code=set(tx_state.accounts_with_adopted_code),
+        pending_code_hashes=dict(tx_state.pending_code_hashes),
         storage_clears=set(tx_state.storage_clears),
         transient_storage=dict(tx_state.transient_storage),
         storage_reads=tx_state.storage_reads,
@@ -785,6 +858,8 @@ def restore_tx_state(
     tx_state.code_writes = snapshot.code_writes
     tx_state.storage_clears = snapshot.storage_clears
     tx_state.transient_storage = snapshot.transient_storage
+    tx_state.accounts_with_adopted_code = snapshot.accounts_with_adopted_code
+    tx_state.pending_code_hashes = snapshot.pending_code_hashes
 
 
 # -- Lifecycle --------------------------------------------------------------
@@ -839,6 +914,8 @@ def incorporate_tx_into_block(
     tx_state.storage_writes.clear()
     tx_state.code_writes.clear()
     tx_state.created_accounts.clear()
+    tx_state.accounts_with_adopted_code.clear()
+    tx_state.pending_code_hashes.clear()
     tx_state.storage_clears.clear()
     tx_state.transient_storage.clear()
     tx_state.storage_reads = set()
