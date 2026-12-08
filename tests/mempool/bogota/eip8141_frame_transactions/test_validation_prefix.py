@@ -14,6 +14,7 @@ from execution_testing import (
     Alloc,
     Bytecode,
     Frame,
+    FrameFlag,
     FrameMode,
     Initcode,
     MempoolTestFiller,
@@ -21,6 +22,7 @@ from execution_testing import (
     Transaction,
     compute_create2_address,
 )
+from execution_testing.base_types import HexNumber
 from execution_testing.forks.forks.eips.bogota.eip_8141 import (
     EXPIRY_VERIFIER_ADDRESS,
 )
@@ -241,6 +243,45 @@ def expiry_frame(deadline: int) -> Frame:
     )
 
 
+FACTORY = (
+    Op.CALLDATACOPY(0, 0, Op.CALLDATASIZE)
+    + Op.POP(Op.CREATE2(value=0, offset=0, size=Op.CALLDATASIZE, salt=0))
+    + Op.STOP
+)
+ACCOUNT_INITCODE = Initcode(deploy_code=approve())
+
+
+DEPLOY_GAS = 60_000
+
+
+def deploying(
+    pre: Alloc,
+    deploy_state_gas: int,
+    verify_gas: int = 30_000,
+    verify_state_gas: int = 0,
+) -> Transaction:
+    """Return `deploy` then `self_verify`: a factory makes the sender."""
+    factory = pre.deploy_contract(code=FACTORY)
+    sender = compute_create2_address(factory, 0, ACCOUNT_INITCODE)
+    pre.fund_address(sender, BALANCE)
+    deploy = Frame(
+        mode=FrameMode.DEFAULT,
+        flags=0,
+        target=factory,
+        gas_limit=DEPLOY_GAS,
+        state_gas_limit=deploy_state_gas,
+        data=bytes(ACCOUNT_INITCODE),
+    )
+    return frame_tx(
+        pre,
+        sender=sender,
+        nonce=0,
+        before=[deploy],
+        verify_gas=verify_gas,
+        verify_state_gas=verify_state_gas,
+    )
+
+
 def prefix_of(pre: Alloc, shape: str, total: int) -> Transaction:
     """Return a transaction whose prefix sums to `total` against the cap."""
     if shape == "self_verify":
@@ -253,6 +294,8 @@ def prefix_of(pre: Alloc, shape: str, total: int) -> Transaction:
         return frame_tx(pre, sender=sender, verify_gas=total - proof_gas)
     if shape == "only_verify_pay":
         return frame_tx(pre, payer=paymaster(pre), verify_gas=total - PAY_GAS)
+    if shape == "deploy_self_verify":
+        return deploying(pre, 450_000, verify_gas=total - DEPLOY_GAS)
     assert shape == "expiry_self_verify"
     return frame_tx(
         pre, before=[expiry_frame(FAR_DEADLINE)], verify_gas=total - EXPIRY_GAS
@@ -265,6 +308,7 @@ def prefix_of(pre: Alloc, shape: str, total: int) -> Transaction:
         "self_verify",
         "self_verify_codeless",
         "only_verify_pay",
+        "deploy_self_verify",
         "expiry_self_verify",
     ],
 )
@@ -281,43 +325,45 @@ def test_verify_gas_cap(
     )
 
 
-FACTORY = (
-    Op.CALLDATACOPY(0, 0, Op.CALLDATASIZE)
-    + Op.POP(Op.CREATE2(value=0, offset=0, size=Op.CALLDATASIZE, salt=0))
-    + Op.STOP
-)
-ACCOUNT_INITCODE = Initcode(deploy_code=approve())
-
-
-def deploying(pre: Alloc, deploy_state_gas: int) -> Transaction:
-    """Return `deploy` then `self_verify`: a factory makes the sender."""
-    factory = pre.deploy_contract(code=FACTORY)
-    sender = compute_create2_address(factory, 0, ACCOUNT_INITCODE)
-    pre.fund_address(sender, BALANCE)
-    deploy = Frame(
-        mode=FrameMode.DEFAULT,
-        flags=0,
-        target=factory,
-        gas_limit=60_000,
-        state_gas_limit=deploy_state_gas,
-        data=bytes(ACCOUNT_INITCODE),
-    )
-    return frame_tx(
-        pre, sender=sender, nonce=0, before=[deploy], verify_gas=30_000
-    )
-
-
 @pytest.mark.parametrize(
-    "shape", ["self_verify", "self_verify_codeless", "deploy"]
+    "shape",
+    [
+        "self_verify",
+        "self_verify_codeless",
+        "deploy",
+        "deploy_and_self_verify",
+        "only_verify_and_pay",
+    ],
 )
 def test_verify_state_gas_cap(
     mempool_test: MempoolTestFiller, pre: Alloc, shape: str
 ) -> None:
-    """Refuse a prefix one over `MAX_VERIFY_STATE_GAS`; admit one at it."""
+    """
+    Refuse a prefix one over `MAX_VERIFY_STATE_GAS`; admit one at it. The
+    budget is summed over the frames of the prefix when two carry one.
+    """
+    shared = 1_000
 
     def budgeting(state_gas: int) -> Transaction:
         if shape == "deploy":
             return deploying(pre, state_gas)
+        if shape == "deploy_and_self_verify":
+            return deploying(pre, state_gas - shared, verify_state_gas=shared)
+        if shape == "only_verify_and_pay":
+            tx = frame_tx(
+                pre,
+                payer=paymaster(pre),
+                verify_gas=30_000,
+                verify_state_gas=state_gas - shared,
+            )
+            assert tx.frames is not None
+            (pay,) = [
+                frame
+                for frame in tx.frames
+                if frame.flags == FrameFlag.APPROVE_PAYMENT
+            ]
+            pay.state_gas_limit = HexNumber(shared)
+            return tx
         return frame_tx(
             pre,
             eoa=shape == "self_verify_codeless",
@@ -333,9 +379,28 @@ def test_verify_state_gas_cap(
     )
 
 
+def test_state_gas_after_the_prefix_is_not_counted(
+    mempool_test: MempoolTestFiller, pre: Alloc
+) -> None:
+    """Admit a frame after the prefix with a state budget over the cap."""
+    subject = frame_tx(pre)
+    assert subject.frames is not None
+    subject.frames[-1].state_gas_limit = HexNumber(
+        MempoolSpec.MAX_VERIFY_STATE_GAS + 1
+    )
+    both_admitted(
+        mempool_test,
+        pre,
+        subject=subject,
+        control=frame_tx(pre),
+        rule=MempoolRule.VERIFY_STATE_GAS,
+    )
+
+
+@pytest.mark.parametrize("position", ["right_after_the_prefix", "last"])
 @pytest.mark.parametrize("eoa", [False, True], ids=["contract", "codeless"])
 def test_verify_frame_after_prefix(
-    mempool_test: MempoolTestFiller, pre: Alloc, eoa: bool
+    mempool_test: MempoolTestFiller, pre: Alloc, eoa: bool, position: str
 ) -> None:
     """Refuse a `VERIFY` frame after the prefix; admit a `DEFAULT` one."""
 
@@ -347,7 +412,11 @@ def test_verify_frame_after_prefix(
             gas_limit=30_000,
             state_gas_limit=0,
         )
-        return frame_tx(pre, eoa=eoa, after=[extra])
+        tx = frame_tx(pre, eoa=eoa, after=[extra])
+        if position == "right_after_the_prefix":
+            assert tx.frames is not None
+            tx.frames.insert(-1, tx.frames.pop())
+        return tx
 
     refused_beside_control(
         mempool_test,
@@ -383,7 +452,12 @@ def test_recognized_prefix(
 
 
 @pytest.mark.parametrize(
-    "prefix", ["two_deploys", "expiry_after_deploy", "verify_without_scope"]
+    "prefix",
+    [
+        "two_deploys",
+        "expiry_after_deploy",
+        "verify_without_scope",
+    ],
 )
 def test_unrecognized_prefix(
     mempool_test: MempoolTestFiller, pre: Alloc, prefix: str
