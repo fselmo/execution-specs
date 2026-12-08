@@ -84,6 +84,17 @@ class MempoolRule(StrEnum):
     """A transaction a new head invalidates is evicted."""
 
 
+DECIDED = frozenset(
+    {
+        MempoolRule.PREFIX_SHAPE,
+        MempoolRule.VERIFY_GAS,
+        MempoolRule.VERIFY_STATE_GAS,
+        MempoolRule.VERIFY_AFTER_PREFIX,
+    }
+)
+"""The rules `static_verdicts` answers for; the fill holds it to them."""
+
+
 def static_verdicts(tx: Transaction) -> Dict[str, bool]:
     """
     Return whether `tx` breaks each rule its frames alone decide: the
@@ -99,11 +110,12 @@ def static_verdicts(tx: Transaction) -> Dict[str, bool]:
     atomic batch.
 
     Where the layout is not recognized, the frames do not say where the
-    prefix ends, so the rules over the prefix are left undecided.
+    prefix ends, and the rules over the prefix count as kept.
     """
+    kept: Dict[str, bool] = dict.fromkeys(DECIDED, False)
     frames = list(tx.frames or [])
     if not frames:
-        return {}
+        return kept
 
     def has(index: int, mode: FrameMode, flags: int) -> bool:
         return (
@@ -129,7 +141,7 @@ def static_verdicts(tx: Transaction) -> Dict[str, bool]:
     ):
         end += 2
     else:
-        return {MempoolRule.PREFIX_SHAPE: True}
+        return kept | {MempoolRule.PREFIX_SHAPE: True}
 
     prefix, body = frames[:end], frames[end:]
     return {
@@ -147,5 +159,7 @@ def static_verdicts(tx: Transaction) -> Dict[str, bool]:
     }
 
 
-STATIC_RULES = StaticRules(rules=frozenset(MempoolRule), judge=static_verdicts)
+STATIC_RULES = StaticRules(
+    rules=frozenset(MempoolRule), decided=DECIDED, judge=static_verdicts
+)
 """`public-mempool-v1`: its rules, and a judge of those frames decide."""
