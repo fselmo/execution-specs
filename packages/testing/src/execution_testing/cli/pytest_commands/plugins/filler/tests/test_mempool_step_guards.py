@@ -92,7 +92,7 @@ MODULE_TEMPLATE = textwrap.dedent(
             rules=["A_RULE"],
             mempool_ruleset="a-ruleset",
             mempool_static_rules=StaticRules(
-                decided=frozenset(), broken=lambda _: []
+                rules=frozenset(["A_RULE"]), judge=lambda _: dict()
             ),
         )
     """

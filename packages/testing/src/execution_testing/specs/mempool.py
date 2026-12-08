@@ -7,7 +7,6 @@ from typing import (
     Any,
     Callable,
     ClassVar,
-    Collection,
     Dict,
     Generator,
     List,
@@ -89,14 +88,19 @@ class Expect(_Step):
 @dataclass(frozen=True)
 class StaticRules:
     """
-    The admission rules of a rule set that a transaction's fields decide,
-    with no state and no execution.
+    A rule set as the fill knows it: the IDs of all its rules, and a
+    judge of those a transaction's fields decide, with no state and no
+    execution.
     """
 
-    decided: frozenset[str]
-    """IDs of the rules `broken` decides."""
-    broken: Callable[[Transaction], Collection[str]]
-    """Return the IDs of the rules a signed transaction breaks."""
+    rules: frozenset[str]
+    """IDs of every rule of the rule set, which a test may name."""
+    judge: Callable[[Transaction], Mapping[str, bool]]
+    """
+    Return, for each rule the fields of a signed transaction decide,
+    whether the transaction breaks it. A rule left out is not decided
+    for that transaction.
+    """
 
 
 BY_RULES = "rules"
@@ -187,11 +191,12 @@ class MempoolTest(BaseTest):
         """
         static = self.mempool_static_rules
         assert static is not None
-        broken = set(static.broken(tx))
-        assert broken <= static.decided, (
-            f"the static rules name {sorted(broken - static.decided)}, "
-            "which they do not list as decided"
+        verdict = dict(static.judge(tx))
+        assert set(verdict) <= static.rules, (
+            f"the static rules judge {sorted(set(verdict) - static.rules)}, "
+            "which the rule set does not have"
         )
+        broken = {rule for rule, is_broken in verdict.items() if is_broken}
         if pending:
             assert not broken, (
                 f"a transaction expected pending breaks {sorted(broken)}"
@@ -202,7 +207,7 @@ class MempoolTest(BaseTest):
             f"{sorted(broken - set(self.rules))}, which the test does not "
             "name"
         )
-        if set(self.rules) <= static.decided:
+        if set(self.rules) <= set(verdict):
             assert broken, (
                 "a transaction expected absent breaks none of the rules "
                 "the test names, and its fields decide all of them"
@@ -411,6 +416,10 @@ class MempoolTest(BaseTest):
         pooled: set[int] = set()
         mined_ids: set[int] = set()
         heads = 0
+        events = 0
+        """Submissions and heads so far: what can change the pool."""
+        expected: Dict[int, Tuple[bool, int]] = {}
+        """Whether each transaction was last expected pending, and when."""
         head_timestamp = int(env.timestamp) - HEAD_BLOCK_TIME
         state: Alloc | LazyAlloc = pre_alloc
         """The state the last head left."""
@@ -435,6 +444,8 @@ class MempoolTest(BaseTest):
 
         steps: List[FixtureStep] = []
         for step in self.steps:
+            if not isinstance(step, Expect):
+                events += 1
             if isinstance(step, Submit):
                 assert step.txs, "a submission holds a transaction"
                 for tx in step.txs:
@@ -506,7 +517,8 @@ class MempoolTest(BaseTest):
                     self._sources[source] += 1
                 for tx in step.not_pending:
                     source = BY_SPECIFICATION
-                    if not heads:
+                    if not heads and tx.error is None:
+                        # Valid when it was submitted, and no head since.
                         source = self._by_static_rules(
                             in_pool(tx), pending=False
                         )
@@ -521,6 +533,16 @@ class MempoolTest(BaseTest):
                     assert tx.error is None, (
                         "a transaction expected pending must be valid"
                     )
+                for tx, now in [
+                    *((tx, True) for tx in step.pending),
+                    *((tx, False) for tx in step.not_pending),
+                ]:
+                    was, then = expected.get(id(tx), (now, events))
+                    assert was == now or then != events, (
+                        "a transaction is expected pending and then absent, "
+                        "or the reverse, with no submission or head between"
+                    )
+                    expected[id(tx)] = (now, events)
                 for count, group in step.at_most:
                     assert 1 <= count < len(group), (
                         "a limit is at least one and below the size of its "
@@ -581,6 +603,11 @@ class MempoolTest(BaseTest):
         assert self.mempool_ruleset, "no `mempool_ruleset` fixture is defined"
         assert self.mempool_static_rules is not None, (
             "no `mempool_static_rules` fixture is defined"
+        )
+        unknown = set(self.rules) - self.mempool_static_rules.rules
+        assert not unknown, (
+            f"the test names {sorted(unknown)}, which the rule set "
+            f"{self.mempool_ruleset} does not have"
         )
         self._sources.clear()
         if self.tx is not None:
