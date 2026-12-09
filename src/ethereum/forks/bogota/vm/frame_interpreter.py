@@ -24,14 +24,18 @@ from ..exceptions import FrameTransactionExecutionError
 from ..fork_types import ExecutionGas, StateGas
 from ..state_tracker import (
     TransactionState,
+    commit_all_pending_delegations,
     copy_tx_state,
     get_account,
     get_code,
     is_account_alive,
     restore_tx_state,
+    set_pending_delegation,
 )
 from ..transactions.frame_transaction import (
     APPROVE_SCOPE_MASK,
+    SET_DELEGATE_DATA_LENGTH,
+    SET_DELEGATE_SELECTOR,
     Frame,
     FrameFlag,
     FrameMode,
@@ -50,7 +54,12 @@ from . import (
     copy_frame_context,
     restore_frame_context,
 )
-from .eoa_delegation import is_valid_delegation, resolve_delegated_code_address
+from .eoa_delegation import (
+    ECDSA_DISABLED_DELEGATION_MARKER,
+    check_ecdsa_disabled_delegate,
+    is_valid_delegation,
+    resolve_delegated_code_address,
+)
 from .exceptions import ExceptionalHalt
 from .gas import (
     GasCosts,
@@ -320,6 +329,27 @@ def create_evm_from_frame(
     )
 
 
+def proves_secp256k1_signature(
+    tx_env: TransactionEnvironment, address: Address
+) -> bool:
+    """
+    Check whether the transaction proves the secp256k1 signature of
+    `address` over the canonical signature hash: the claim of the
+    secp256k1 protocol verifier, for `address` as `key` and the
+    signature hash as `msg`, as `HASCLAIM` tests it (see `proves_claim`).
+    """
+    frame_context = tx_env.frame_context
+    assert frame_context is not None
+
+    return proves_claim(
+        frame_context.tx,
+        frame_context.signature_hash,
+        verifier=Bytes32(address_key(SECP256K1_VERIFIER_ADDRESS)),
+        key=Bytes32(address_key(address)),
+        msg=frame_context.signature_hash,
+    )
+
+
 def proves_default_code_signature(
     tx_env: TransactionEnvironment,
     frame: Frame,
@@ -328,24 +358,17 @@ def proves_default_code_signature(
     Check whether the transaction proves the secp256k1 signature of a
     `VERIFY` frame's resolved target over the canonical signature hash.
 
-    The frame's data must be empty, and the transaction must prove the
-    claim of the secp256k1 protocol verifier, for the resolved target as
-    `key` and the canonical signature hash as `msg`, as `HASCLAIM` tests
-    it (see `proves_claim`).
+    The frame's data must be empty, and the transaction must prove
+    that signature (see `proves_secp256k1_signature`).
     """
     frame_context = tx_env.frame_context
     assert frame_context is not None
-    tx = frame_context.tx
 
     if len(frame.data) != 0:
         return False
 
-    return proves_claim(
-        tx,
-        frame_context.signature_hash,
-        verifier=Bytes32(address_key(SECP256K1_VERIFIER_ADDRESS)),
-        key=Bytes32(address_key(resolve_frame_target(tx, frame))),
-        msg=frame_context.signature_hash,
+    return proves_secp256k1_signature(
+        tx_env, resolve_frame_target(frame_context.tx, frame)
     )
 
 
@@ -381,6 +404,77 @@ def execute_default_verify_code(
     if not attempt_approval(tx_env, allowed_scope):
         return FrameStatus.FAILURE
 
+    return FrameStatus.SUCCESS
+
+
+def execute_default_set_delegate_code(
+    tx_env: TransactionEnvironment,
+    frame: Frame,
+    gas_meter: GasMeter,
+    accessed_addresses: Set[Address],
+) -> FrameStatus:
+    """
+    Execute the set-delegate operation of the protocol default code,
+    returning the frame's status: give a sender without code an
+    ECDSA-disabled delegation ([EIP-7851]) to the address in the
+    frame's data.
+
+    The frame must open an atomic batch whose next frame is a `SENDER`
+    frame at the sender, so the new delegate runs in the same batch,
+    and the transaction must prove the sender's secp256k1 signature
+    over the canonical signature hash. Anything else reverts the frame.
+
+    The operation then applies `SETSELFDELEGATE` for the sender: the
+    delegate's access is charged and the delegate is checked as the
+    instruction does, halting the frame exceptionally on a delegate it
+    refuses. The instruction's own cost is not charged; the new
+    indicator is paid as state gas instead.
+
+    [EIP-7851]: https://eips.ethereum.org/EIPS/eip-7851
+    """
+    frame_context = tx_env.frame_context
+    assert frame_context is not None
+    tx = frame_context.tx
+    tx_state = tx_env.state
+
+    # The selector, 12 bytes of zero padding, then the address.
+    data = frame.data
+    if len(data) != SET_DELEGATE_DATA_LENGTH or any(data[4:16]):
+        return FrameStatus.FAILURE
+    delegate_address = Address(data[16:])
+
+    if FrameFlag.ATOMIC_BATCH not in frame.flags:
+        return FrameStatus.FAILURE
+    next_index = int(frame_context.current_frame_index) + 1
+    if next_index >= len(tx.frames):
+        return FrameStatus.FAILURE
+    next_frame = tx.frames[next_index]
+    if (
+        next_frame.mode != FrameMode.SENDER
+        or resolve_frame_target(tx, next_frame) != tx.sender
+    ):
+        return FrameStatus.FAILURE
+
+    if not proves_secp256k1_signature(tx_env, tx.sender):
+        return FrameStatus.FAILURE
+
+    if delegate_address in accessed_addresses:
+        charge_gas_from_meter(gas_meter, GasCosts.WARM_ACCESS)
+    else:
+        accessed_addresses.add(delegate_address)
+        charge_gas_from_meter(gas_meter, GasCosts.COLD_ACCOUNT_ACCESS)
+
+    check_ecdsa_disabled_delegate(tx_state, delegate_address)
+
+    charge_frame_state_gas(frame_context, StateGasCosts.AUTH_BASE)
+    if not is_account_alive(tx_state, tx.sender):
+        charge_frame_state_gas(frame_context, StateGasCosts.NEW_ACCOUNT)
+
+    set_pending_delegation(
+        tx_state,
+        tx.sender,
+        ECDSA_DISABLED_DELEGATION_MARKER + delegate_address,
+    )
     return FrameStatus.SUCCESS
 
 
@@ -621,6 +715,49 @@ def execute_frame(
                 accounts_to_delete=set(),
             )
 
+    if (
+        frame.mode == FrameMode.SENDER
+        and resolved_target == tx.sender
+        and target_account.code_hash == EMPTY_CODE_HASH
+        and frame.data[:4] == SET_DELEGATE_SELECTOR
+    ):
+        try:
+            status = execute_default_set_delegate_code(
+                tx_env, frame, gas_meter, accessed_addresses
+            )
+        except ExceptionalHalt:
+            # A charge its pool could not cover, or a delegate the
+            # instruction refuses: the frame halts exceptionally,
+            # consuming its execution budget.
+            restore_frame_context(tx_env, entry_snapshot)
+            return FrameOutcome(
+                receipt=FrameReceipt(
+                    status=FrameStatus.FAILURE,
+                    gas_used=GasUsed(
+                        execution=execution_budget,
+                        state=Uint(0),
+                    ),
+                    logs=(),
+                ),
+                refund_counter=0,
+                accounts_to_delete=set(),
+            )
+        if status == FrameStatus.SUCCESS:
+            commit_all_pending_delegations(tx_state)
+            journal.warm_addresses.update(accessed_addresses)
+        return FrameOutcome(
+            receipt=FrameReceipt(
+                status=status,
+                gas_used=GasUsed(
+                    execution=execution_budget - Uint(gas_meter.gas_left),
+                    state=state_budget - Uint(frame_context.state_gas_left),
+                ),
+                logs=(),
+            ),
+            refund_counter=0,
+            accounts_to_delete=set(),
+        )
+
     try:
         evm = create_evm_from_frame(
             block_env,
@@ -661,6 +798,7 @@ def execute_frame(
         state=state_budget - Uint(frame_context.state_gas_left),
     )
     if evm.error is None:
+        commit_all_pending_delegations(tx_env.state)
         journal.warm_addresses.update(evm.accessed_addresses)
         journal.warm_storage_keys.update(evm.accessed_storage_keys)
         receipt = FrameReceipt(

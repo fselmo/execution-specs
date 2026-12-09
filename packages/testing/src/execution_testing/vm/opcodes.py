@@ -5274,6 +5274,46 @@ class Opcodes(Opcode, Enum):
     Source: [evm.codes/#A4](https://www.evm.codes/#A4)
     """
 
+    SETSELFDELEGATE = Opcode(
+        0xA7,
+        popped_stack_items=1,
+        kwargs=["delegate_address"],
+        metadata={"address_warm": False},
+    )
+    """
+    SETSELFDELEGATE(delegate_address)
+    ----
+
+    Description
+    ----
+    Set the current account's delegation to `delegate_address` with the
+    ECDSA-disabled prefix `0xef0101`, written when the top-level frame ends.
+    Halts when `delegate_address` has no code to run or can lose it
+
+    Inputs
+    ----
+    - delegate_address: 20-byte address the account delegates to
+
+    Outputs
+    ----
+    - None
+
+    Fork
+    ----
+    Bogota
+
+    Gas
+    ----
+    - static_gas = 9500
+    - dynamic_gas = account access of `delegate_address`
+
+    Metadata
+    ----
+    - address_warm: whether the delegate is already warm (default: False)
+
+    Source: [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851)
+    """
+
     DUPN = Opcode(
         0xE6,
         pushed_stack_items=1,

@@ -28,13 +28,19 @@ from ...state_tracker import (
     increment_nonce,
     is_account_alive,
     move_ether,
+    set_pending_delegation,
 )
 from ...utils.address import (
     compute_contract_address,
     compute_create2_contract_address,
     to_address_masked,
 )
-from ...vm.eoa_delegation import calculate_delegation_cost
+from ...vm.eoa_delegation import (
+    ECDSA_DISABLED_DELEGATION_MARKER,
+    calculate_delegation_cost,
+    check_ecdsa_disabled_delegate,
+    get_delegated_code_address,
+)
 from .. import (
     CALL_SUCCESS,
     Evm,
@@ -46,6 +52,7 @@ from ..exceptions import (
     InvalidInPureContext,
     OutOfGasError,
     Revert,
+    SelfDelegateWithoutDelegation,
     WriteInStaticContext,
 )
 from ..gas import (
@@ -1044,3 +1051,52 @@ def revert(evm: Evm) -> None:
 
     # PROGRAM COUNTER
     # no-op
+
+
+def setselfdelegate(evm: Evm) -> None:
+    """
+    Record a deferred ECDSA-disabled delegation of the current account to
+    `delegate_address`.
+
+    Halts exceptionally in a static context, when the current account's
+    raw code is not a delegation indicator, or when `delegate_address`
+    cannot serve as a delegate. Otherwise records
+    `0xef0101 || delegate_address` as pending. Pending indicators are
+    written when the top-level frame ends successfully.
+
+    See [EIP-7851].
+
+    [EIP-7851]: https://eips.ethereum.org/EIPS/eip-7851
+    """
+    if evm.is_static:
+        raise WriteInStaticContext
+
+    # STACK
+    delegate_address = to_address_masked(pop(evm.stack))
+
+    # GAS
+    if delegate_address in evm.accessed_addresses:
+        access_gas_cost = GasCosts.WARM_ACCESS
+    else:
+        evm.accessed_addresses.add(delegate_address)
+        access_gas_cost = GasCosts.COLD_ACCOUNT_ACCESS
+    charge_gas(evm, GasCosts.OPCODE_SETSELFDELEGATE + access_gas_cost)
+
+    tx_state = evm.tx_env.state
+    current_code = get_code(
+        tx_state, get_account(tx_state, evm.current_target).code_hash
+    )
+    if get_delegated_code_address(current_code) is None:
+        raise SelfDelegateWithoutDelegation
+
+    check_ecdsa_disabled_delegate(tx_state, delegate_address)
+
+    # OPERATION
+    set_pending_delegation(
+        tx_state,
+        evm.current_target,
+        ECDSA_DISABLED_DELEGATION_MARKER + delegate_address,
+    )
+
+    # PROGRAM COUNTER
+    evm.pc += Uint(1)
