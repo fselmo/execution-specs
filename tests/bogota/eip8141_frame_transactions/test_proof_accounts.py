@@ -340,6 +340,169 @@ def test_account_deploys_itself(
     )
 
 
+NEXT_NONCE_OFFSETS = [
+    pytest.param(-1, id="one_below", marks=pytest.mark.exception_test),
+    pytest.param(0, id="account_nonce"),
+    pytest.param(1, id="one_above", marks=pytest.mark.exception_test),
+]
+"""A transaction's nonce, relative to its sender's."""
+
+
+def nonce_error(next_nonce_offset: int) -> Optional[TransactionException]:
+    """Return how a transaction with such a nonce is rejected, if it is."""
+    if next_nonce_offset < 0:
+        return TransactionException.NONCE_MISMATCH_TOO_LOW
+    elif next_nonce_offset == 0:
+        return None
+    return TransactionException.NONCE_MISMATCH_TOO_HIGH
+
+
+@pytest.mark.parametrize(
+    "sender_kind", ["codeless_sender", "contract_sender", "delegated_sender"]
+)
+@pytest.mark.parametrize(
+    "same_block", [False, True], ids=["next_block", "same_block"]
+)
+@pytest.mark.parametrize("next_nonce_offset", NEXT_NONCE_OFFSETS)
+def test_second_transaction_nonce(
+    blockchain_test: BlockchainTestFiller,
+    pre: Alloc,
+    sender_kind: str,
+    same_block: bool,
+    next_nonce_offset: int,
+) -> None:
+    """
+    Send a second frame transaction from a sender with the nonce its
+    first one left, one below it, or one above it, in the same block or
+    the next: only the first is valid, whatever code the sender has.
+    """
+    approves = Op.APPROVE(0, 0, Spec.APPROVE_EXECUTION_AND_PAYMENT)
+    sender: Address
+    if sender_kind == "codeless_sender":
+        sender = pre.fund_eoa()
+        first_nonce = int(sender.nonce)
+    elif sender_kind == "contract_sender":
+        first_nonce = 1
+        sender = pre.deploy_contract(
+            code=approves, balance=10**18, nonce=first_nonce
+        )
+    elif sender_kind == "delegated_sender":
+        delegated = pre.fund_eoa(delegation=pre.deploy_contract(approves))
+        sender, first_nonce = delegated, int(delegated.nonce)
+    else:
+        raise ValueError(sender_kind)
+    counter = pre.deploy_contract(
+        Op.SSTORE(SLOT_EXECUTED, Op.ADD(Op.SLOAD(SLOT_EXECUTED), 1))
+    )
+    error = nonce_error(next_nonce_offset)
+
+    def transaction(
+        nonce: int, error: Optional[TransactionException] = None
+    ) -> Transaction:
+        return Transaction(
+            sender=sender,
+            nonce=nonce,
+            frames=[Frame.verify(), Frame.sender(target=counter)],
+            # Only the sender without code proves a signature; the
+            # others are approved by the code they run.
+            prove_sender=sender_kind == "codeless_sender",
+            error=error,
+        )
+
+    first = transaction(first_nonce)
+    second = transaction(first_nonce + 1 + next_nonce_offset, error)
+    if same_block:
+        # An invalid second transaction takes the first one with it.
+        blocks = [Block(txs=[first, second], exception=error)]
+        included = 2 if error is None else 0
+    else:
+        blocks = [Block(txs=[first]), Block(txs=[second], exception=error)]
+        included = 2 if error is None else 1
+
+    blockchain_test(
+        pre=pre,
+        blocks=blocks,
+        post={
+            sender: Account(nonce=first_nonce + included),
+            counter: Account(storage={SLOT_EXECUTED: included}),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "creates_first", [False, True], ids=["approves_only", "creates_first"]
+)
+@pytest.mark.parametrize("next_nonce_offset", NEXT_NONCE_OFFSETS)
+def test_deployed_account_next_nonce(
+    blockchain_test: BlockchainTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    creates_first: bool,
+    next_nonce_offset: int,
+) -> None:
+    """
+    Send a second frame transaction from an account that deployed itself
+    in its first one, which carried nonce zero.
+
+    The account's creation sets its nonce to one and its payment approval
+    increments it, so its second transaction carries nonce two, not one.
+    `APPROVE` increments whatever the nonce is by then: a `CREATE` the
+    account runs in a frame before it approves moves its next nonce to
+    three.
+    """
+    owner = make_owner("secp256k1", pre, 1)
+    # A `VERIFY` frame calls the account without calldata.
+    code = Conditional(
+        condition=Op.CALLDATASIZE,
+        if_true=Op.CREATE(0, 0, 0) + Op.STOP,
+        if_false=account_code(owner),
+    )
+    initcode = Initcode(deploy_code=code)
+    factory = fork.deterministic_factory_contract_address()
+    assert factory is not None
+    sender = compute_create2_address(factory, SALT, initcode)
+    pre.fund_address(sender, 10**18)
+    target = pre.deploy_contract(BODY_CODE)
+
+    create = [Frame.default(target=sender, data=b"\x01", **DEPLOY_GAS)]
+    first = Transaction(
+        sender=sender,
+        nonce=0,
+        frames=[
+            owner.proof(),
+            Frame.default(
+                target=factory,
+                data=bytes(SALT) + bytes(initcode),
+                **DEPLOY_GAS,
+            ),
+            *(create if creates_first else []),
+            Frame.verify(),
+        ],
+    )
+    # Creation, the `CREATE` and the payment approval each add one.
+    account_nonce = 3 if creates_first else 2
+
+    error = nonce_error(next_nonce_offset)
+    valid = error is None
+    second = Transaction(
+        sender=sender,
+        nonce=account_nonce + next_nonce_offset,
+        frames=[owner.proof(), Frame.verify(), Frame.sender(target=target)],
+        error=error,
+    )
+
+    blockchain_test(
+        pre=pre,
+        blocks=[Block(txs=[first]), Block(txs=[second], exception=error)],
+        post={
+            sender: Account(
+                code=code, nonce=account_nonce + (1 if valid else 0)
+            ),
+            target: Account(storage={SLOT_EXECUTED: 1} if valid else {}),
+        },
+    )
+
+
 def test_self_destructed_new_account_replays_its_transaction(
     blockchain_test: BlockchainTestFiller,
     pre: Alloc,
