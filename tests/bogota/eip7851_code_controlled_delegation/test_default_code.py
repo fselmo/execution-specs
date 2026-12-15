@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, Tuple
 import pytest
 from execution_testing import (
     EOA,
+    SECP256K1_VERIFIER,
     Account,
     Address,
     Alloc,
@@ -503,6 +504,42 @@ def test_an_account_with_code_runs_its_code(
                 storage={1: 1},
             ),
         },
+    )
+
+
+def test_a_contract_sender_runs_its_code_for_the_input(
+    state_test: StateTestFiller, pre: Alloc, recorder: Address
+) -> None:
+    """
+    Send the operation's input in a `SENDER` frame at a sender that is a
+    contract: the default code only stands in for an account without
+    code, so the contract's own code runs with that input and its code
+    stays.
+    """
+    code = Conditional(
+        condition=Op.CALLDATASIZE,
+        if_true=RECORDS_ITS_RUN,
+        if_false=Op.APPROVE(
+            0, 0, FrameFlag.APPROVE_EXECUTION | FrameFlag.APPROVE_PAYMENT
+        ),
+    )
+    account = pre.deploy_contract(code=code, balance=10**18)
+
+    state_test(
+        pre=pre,
+        tx=Transaction(
+            sender=account,
+            nonce=1,
+            frames=[
+                Frame.verify(),
+                Frame.sender(
+                    data=set_delegate(recorder),
+                    gas_limit=BUDGET,
+                    state_gas_limit=BUDGET,
+                ),
+            ],
+        ),
+        post={account: Account(code=code, storage={1: 1}, nonce=2)},
     )
 
 
@@ -1340,3 +1377,50 @@ def test_a_failed_operation_charges_the_creation_again(
         ],
     ).resolve_frames(fork, payer=payer, pin_total_gas=False)
     state_test(pre=pre, tx=tx, post={account: delegated_to(delegate)})
+
+
+def test_the_secp256k1_claim_still_holds_after_the_operation(
+    state_test: StateTestFiller, pre: Alloc, fork: Fork, recorder: Address
+) -> None:
+    """
+    Test for the account's secp256k1 claim in the frame after the
+    operation disabled its key, in the frame's code and three calls below
+    it: the claim still holds, since `HASCLAIM` compares the claims of
+    the transaction's proof frames and does not read the account's code.
+    """
+    account = pre.fund_eoa()
+    claim = Op.HASCLAIM(
+        SECP256K1_VERIFIER, account, Op.TXPARAM(FrameSpec.TXPARAM_SIG_HASH)
+    )
+    indicator = DelegationDesignation.ECDSA_DISABLED.designate(recorder)
+    # The account holds the indicator by the time the claim is tested.
+    records = Op.SSTORE(1, claim) + Op.SSTORE(2, Op.EXTCODESIZE(account))
+    deepest = pre.deploy_contract(code=records)
+    callee = deepest
+    for _ in range(2):
+        callee = pre.deploy_contract(code=Op.CALL(address=callee))
+    checker = pre.deploy_contract(code=records + Op.CALL(address=callee))
+    observed = Account(storage={1: 1, 2: len(indicator)})
+    state_gas = 2 * records.state_cost(fork)
+
+    state_test(
+        pre=pre,
+        tx=transaction(
+            account,
+            fork,
+            accepting_frames(
+                fork,
+                recorder,
+                next_frame(
+                    target=checker,
+                    state_gas_limit=state_gas,
+                    state_gas_used=state_gas,
+                ),
+            ),
+        ),
+        post={
+            account: delegated_to(recorder),
+            checker: observed,
+            deepest: observed,
+        },
+    )
