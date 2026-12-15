@@ -25,6 +25,7 @@ from execution_testing import (
     Bytes,
     CodeGasMeasure,
     Conditional,
+    DelegationDesignation,
     Fork,
     Frame,
     Hash,
@@ -671,16 +672,39 @@ def test_vouch_ends_with_transaction(
     )
 
 
-@pytest.mark.pre_alloc_mutable
+@pytest.mark.parametrize(
+    "signer_code",
+    [
+        pytest.param("contract_code", marks=pytest.mark.pre_alloc_mutable),
+        pytest.param(
+            "ecdsa_disabled_delegation",
+            # On a live network an authorization sets the delegation, and
+            # it cannot write the ECDSA-disabled designation.
+            marks=pytest.mark.execute(
+                pytest.mark.skip(reason="Requires an ECDSA-disabled pre-state")
+            ),
+        ),
+    ],
+)
 def test_vouch_ends_with_frame(
     state_test: StateTestFiller,
     pre: Alloc,
+    signer_code: str,
 ) -> None:
     """
     Test that a vouch written in one frame of a frame transaction does not
-    reach the next frame.
+    reach the next frame, whether the signer's own code wrote it or the
+    delegate code of an ECDSA-disabled signer.
     """
-    signer = pre.fund_eoa(code=VOUCH_CODE)
+    if signer_code == "contract_code":
+        signer = pre.fund_eoa(code=VOUCH_CODE)
+    elif signer_code == "ecdsa_disabled_delegation":
+        signer = pre.fund_eoa(
+            delegation=pre.deploy_contract(VOUCH_CODE),
+            delegation_designation=DelegationDesignation.ECDSA_DISABLED,
+        )
+    else:
+        raise ValueError(signer_code)
     slot = vouch_slot(signed_input(signer))
     sender = pre.fund_eoa()
 
