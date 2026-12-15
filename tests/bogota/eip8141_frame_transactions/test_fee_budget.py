@@ -330,6 +330,60 @@ def test_tip_settlement(
     )
 
 
+def test_full_tip_while_gasprice_reports_the_base_fee(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+) -> None:
+    """
+    Pay the coinbase the whole tip per gas on the gas used while
+    `GASPRICE` reports the base fee alone.
+
+    With no headroom in the budget, `GASPRICE` reports no tip, since no
+    tip could be paid on every unit of `max_gas`. The escrow still covers
+    the unused gas at the base fee, and a state budget the frame leaves
+    unused is enough of it to back the full tip on the gas used.
+    """
+    unused_state_gas = 10_000_000
+    sender = pre.fund_eoa(amount=FUNDS)
+    probe_code = Op.SSTORE(0, Op.GASPRICE) + Op.SSTORE(1, Op.BASEFEE) + Op.STOP
+    probe = pre.deploy_contract(code=probe_code)
+    frames = [
+        Frame.verify(state_gas_limit=0),
+        Frame.default(
+            target=probe,
+            code=probe_code,
+            state_gas_limit=probe_code.state_cost(fork) + unused_state_gas,
+        ),
+    ]
+    fees = fee_budget(fork, sender, frames)
+    tx = Transaction(
+        sender=sender,
+        max_fee=fees.required_max_fee,
+        max_priority_fee_per_gas=PRIORITY_FEE,
+        frames=frames,
+    ).resolve_frames(fork)
+
+    gas_used = tx.frame_settlement(fork).payer_gas_used()
+    tip = PRIORITY_FEE * gas_used
+    # The premise: the unused gas backs the whole tip at the base fee.
+    assert (fees.max_gas - gas_used) * BASE_FEE >= tip
+
+    env = Environment(base_fee_per_gas=BASE_FEE)
+    state_test(
+        env=env,
+        pre=pre,
+        tx=tx,
+        post={
+            probe: Account(storage={0: BASE_FEE, 1: BASE_FEE}),
+            sender: Account(
+                nonce=1, balance=FUNDS - gas_used * BASE_FEE - tip
+            ),
+            env.fee_recipient: Account(balance=tip),
+        },
+    )
+
+
 @pytest.mark.parametrize(
     "budget",
     [
