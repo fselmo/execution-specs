@@ -669,6 +669,153 @@ def test_a_frame_follows_the_old_indicator_until_it_ends(
     )
 
 
+@pytest.mark.parametrize("ending", ["revert", "halt"])
+def test_a_failed_call_discards_the_indicator_in_a_frame_that_succeeds(
+    state_test: StateTestFiller, pre: Alloc, ending: str
+) -> None:
+    """
+    Discard the indicator an account recorded when a call enclosing its
+    frame fails inside a frame of a frame transaction that goes on to
+    succeed: the frame's end writes nothing, and the next frame reads the
+    old indicator.
+    """
+    wallet = pre.deploy_contract(code=WALLET)
+    new_delegate = pre.deploy_contract(code=Op.SSTORE(2, 1))
+    account = pre.fund_eoa(delegation=wallet)
+    relayer = pre.fund_eoa()
+    old_indicator = DelegationDesignation.ECDSA_ENABLED.designate(wallet)
+    # Leaves its slot 0 unset when the instruction ran before it failed.
+    discarder = call_then_end(pre, account, ending)
+    storage = Storage()
+    caller_code = (
+        Op.MSTORE(0, new_delegate)
+        # Not all the gas: a halt burns what the call was given.
+        + Op.SSTORE(
+            storage.store_next(0, "the enclosing call failed"),
+            Op.CALL(gas=600_000, address=discarder, args_size=32),
+        )
+        + Op.SSTORE(storage.store_next(1, "the frame went on"), 1)
+    )
+    caller = pre.deploy_contract(code=caller_code, storage=storage.canary())
+    observer = pre.deploy_contract(code=Op.SSTORE(0, Op.EXTCODEHASH(account)))
+    budget = {"gas_limit": 1_000_000, "state_gas_limit": 500_000}
+    tx = Transaction(
+        sender=relayer,
+        frames=[
+            Frame.proof(relayer),
+            Frame.verify(gas_limit=60_000),
+            Frame.sender(target=caller, **budget),
+            Frame.sender(target=observer, **budget),
+        ],
+    )
+    state_test(
+        pre=pre,
+        tx=tx,
+        post={
+            caller: Account(storage=storage),
+            discarder: Account(storage={}),
+            account: Account(code=old_indicator, storage={}),
+            observer: Account(storage={0: Bytes(old_indicator).keccak256()}),
+        },
+    )
+
+
+def test_the_last_indicator_of_a_frame_is_the_one_the_next_frame_runs(
+    state_test: StateTestFiller, pre: Alloc
+) -> None:
+    """
+    Record two indicators for an account in one frame of a frame
+    transaction, each naming another delegate: the old delegate records
+    the second, since nothing is written before the frame ends, and the
+    next frame's call to the account runs the delegate recorded last.
+    """
+    wallet = pre.deploy_contract(code=WALLET)
+    first_delegate = pre.deploy_contract(code=Op.SSTORE(3, 1))
+    last_delegate = pre.deploy_contract(code=Op.SSTORE(2, 1))
+    account = pre.fund_eoa(delegation=wallet)
+    relayer = pre.fund_eoa()
+    storage = Storage()
+    caller = pre.deploy_contract(
+        code=Op.MSTORE(0, first_delegate)
+        + Op.SSTORE(
+            storage.store_next(1, "records the first"),
+            Op.CALL(address=account, args_size=32),
+        )
+        + Op.MSTORE(0, last_delegate)
+        + Op.SSTORE(
+            storage.store_next(1, "records the last"),
+            Op.CALL(address=account, args_size=32),
+        )
+    )
+    budget = {"gas_limit": 500_000, "state_gas_limit": 500_000}
+    tx = Transaction(
+        sender=relayer,
+        frames=[
+            Frame.proof(relayer),
+            Frame.verify(gas_limit=60_000),
+            Frame.sender(target=caller, **budget),
+            Frame.sender(target=account, **budget),
+        ],
+    )
+    state_test(
+        pre=pre,
+        tx=tx,
+        post={
+            caller: Account(storage=storage),
+            # Slot 1 by the old delegate, slot 2 by the last one; the
+            # first would set slot 3.
+            account: Account(
+                code=DelegationDesignation.ECDSA_DISABLED.designate(
+                    last_delegate
+                ),
+                storage={1: 1, 2: 1},
+            ),
+        },
+    )
+
+
+def test_a_frame_runs_the_delegate_written_after_the_account_approved(
+    state_test: StateTestFiller, pre: Alloc
+) -> None:
+    """
+    Approve a frame transaction with the account's delegate, redelegate
+    the account in a `SENDER` frame, and call the account in the next
+    `SENDER` frame: it runs the new delegate. The old one would refuse a
+    second approval and revert that frame.
+    """
+    approve = Op.APPROVE(
+        0, 0, FrameFlag.APPROVE_EXECUTION | FrameFlag.APPROVE_PAYMENT
+    )
+    wallet = pre.deploy_contract(
+        code=Conditional(
+            condition=Op.CALLDATASIZE, if_true=WALLET, if_false=approve
+        )
+    )
+    new_delegate = pre.deploy_contract(code=Op.SSTORE(2, 1))
+    account = pre.fund_eoa(delegation=wallet)
+    budget = {"gas_limit": 200_000, "state_gas_limit": 200_000}
+    tx = Transaction(
+        sender=account,
+        frames=[
+            Frame.verify(gas_limit=60_000),
+            Frame.sender(data=Hash(new_delegate, left_padding=True), **budget),
+            Frame.sender(**budget),
+        ],
+    )
+    state_test(
+        pre=pre,
+        tx=tx,
+        post={
+            account: Account(
+                code=DelegationDesignation.ECDSA_DISABLED.designate(
+                    new_delegate
+                ),
+                storage={1: 1, 2: 1},
+            ),
+        },
+    )
+
+
 @pytest.mark.parametrize(
     "runs_it", [pytest.param(True, marks=pytest.mark.exception_test), False]
 )
