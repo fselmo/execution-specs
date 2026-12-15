@@ -7,6 +7,8 @@ exercised from a `DEFAULT` frame that stores what it reads, so the post
 state pins the value each selector returns.
 """
 
+from typing import List, Tuple
+
 import pytest
 from execution_testing import (
     DEFAULT_FRAME_GAS_LIMIT,
@@ -20,7 +22,9 @@ from execution_testing import (
     Fork,
     Frame,
     Op,
+    Opcode,
     StateTestFiller,
+    Storage,
     Transaction,
 )
 
@@ -595,5 +599,130 @@ def test_framedatacopy(
                     ),
                 }
             )
+        },
+    )
+
+
+@pytest.mark.with_all_call_opcodes
+def test_nested_call_reads_a_later_frame(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    call_opcode: Opcode,
+) -> None:
+    """
+    Read later frames' declared fields and data from a contract called
+    within an earlier frame: `FRAMEPARAM`, `FRAMEDATALOAD` and
+    `FRAMEDATACOPY` answer at every call depth, and for frames that have
+    not run yet.
+    """
+    reading_frame_gas = PROBE_FRAME_GAS
+    later_frame_index = 3
+    later_frame_gas = PROBE_FRAME_GAS // 2
+    later_value = 5
+    payment_frame_index = 5
+    sender = pre.fund_eoa()
+    recipient = pre.deploy_contract(code=Op.STOP)
+    # Every field of a frame that does not depend on its execution. But
+    # for the scope of the batch's frame, none is zero, nor what the
+    # reading frame declares for itself.
+    readings: List[Tuple[int, int, Address | int]] = [
+        (later_frame_index, Spec.FRAMEPARAM_RESOLVED_TARGET, recipient),
+        (
+            later_frame_index,
+            Spec.FRAMEPARAM_EXECUTION_GAS_LIMIT,
+            later_frame_gas,
+        ),
+        (later_frame_index, Spec.FRAMEPARAM_MODE, Spec.MODE_SENDER),
+        (later_frame_index, Spec.FRAMEPARAM_FLAGS, Spec.ATOMIC_BATCH_FLAG),
+        (
+            later_frame_index,
+            Spec.FRAMEPARAM_DATA_LENGTH,
+            len(PROBE_FRAME_DATA),
+        ),
+        (later_frame_index, Spec.FRAMEPARAM_ATOMIC_BATCH, 1),
+        (later_frame_index, Spec.FRAMEPARAM_VALUE, later_value),
+        (
+            later_frame_index,
+            Spec.FRAMEPARAM_STATE_GAS_LIMIT,
+            PROBE_FRAME_STATE_GAS,
+        ),
+        # A frame of an atomic batch has no scope to allow, and its
+        # batch flag is not one.
+        (later_frame_index, Spec.FRAMEPARAM_ALLOWED_SCOPE, 0),
+        (
+            payment_frame_index,
+            Spec.FRAMEPARAM_ALLOWED_SCOPE,
+            Spec.APPROVE_PAYMENT,
+        ),
+    ]
+    data_offset = 32 * len(readings)
+    returned_size = data_offset + 64
+
+    # The reader returns what it read, so that a static call can read too.
+    reader_code = Bytecode()
+    storage = Storage()
+    records = Bytecode()
+    for position, (frame_index, parameter, expected) in enumerate(readings):
+        offset = 32 * position
+        reader_code += Op.MSTORE(offset, Op.FRAMEPARAM(frame_index, parameter))
+        records += Op.SSTORE(storage.store_next(expected), Op.MLOAD(offset))
+    reader_code += (
+        Op.MSTORE(data_offset, Op.FRAMEDATALOAD(0, later_frame_index))
+        + Op.FRAMEDATACOPY(data_offset + 32, 8, 32, later_frame_index)
+        + Op.RETURN(0, returned_size)
+    )
+    records += Op.SSTORE(
+        storage.store_next(PROBE_FRAME_DATA[:32], "first word"),
+        Op.MLOAD(data_offset),
+    ) + Op.SSTORE(
+        storage.store_next(PROBE_FRAME_DATA[8:], "copied word"),
+        Op.MLOAD(data_offset + 32),
+    )
+    reader = pre.deploy_contract(code=reader_code)
+    reading_frame_state_gas = records.state_cost(fork)
+    assert reading_frame_state_gas != PROBE_FRAME_STATE_GAS
+    # A failed call leaves the memory zeroed, and all but one of the
+    # expected words are not zero.
+    forwarder = pre.deploy_contract(
+        code=Op.POP(
+            call_opcode(address=reader, ret_offset=0, ret_size=returned_size)
+        )
+        + records
+        + Op.STOP
+    )
+
+    tx = Transaction(
+        sender=sender,
+        frames=[
+            Frame.proof(sender),
+            Frame.verify(flags=Spec.APPROVE_EXECUTION),
+            Frame.default(
+                target=forwarder,
+                gas_limit=reading_frame_gas,
+                state_gas_limit=reading_frame_state_gas,
+            ),
+            Frame.sender(
+                flags=Spec.ATOMIC_BATCH_FLAG,
+                target=recipient,
+                value=later_value,
+                gas_limit=later_frame_gas,
+                state_gas_limit=PROBE_FRAME_STATE_GAS,
+                data=PROBE_FRAME_DATA,
+            ),
+            # A frame without the flag closes the batch.
+            Frame.sender(target=pre.deploy_contract(code=Op.STOP)),
+            Frame.verify(flags=Spec.APPROVE_PAYMENT),
+        ],
+    )
+    assert tx.frames is not None
+    assert tx.frames[later_frame_index].data == PROBE_FRAME_DATA
+
+    state_test(
+        pre=pre,
+        tx=tx,
+        post={
+            forwarder: Account(storage=storage),
+            recipient: Account(balance=later_value),
         },
     )
