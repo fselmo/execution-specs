@@ -99,6 +99,55 @@ def test_expiry_verifier_frame(
 
 
 @pytest.mark.exception_test
+@pytest.mark.pre_alloc_mutable
+def test_expiry_frame_without_the_verifier_contract(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+) -> None:
+    """
+    Send an unexpired expiry verifier frame while no contract is deployed
+    at the expiry verifier address: the frame runs the default code,
+    which reverts in a `VERIFY` frame without approval scope, so the
+    transaction is invalid.
+
+    The contract is not installed by the protocol, and a client may only
+    check the expiry itself where the result matches executing it.
+    `test_expiry_verifier_frame[future_expiry]` is the same transaction
+    with the contract in place.
+    """
+    del pre[Spec.EXPIRY_VERIFIER]
+    sender = pre.fund_eoa()
+    target_code = Op.SSTORE(SLOT_EXECUTED, 1) + Op.STOP
+    target = pre.deploy_contract(code=target_code)
+    expiry = BLOCK_TIMESTAMP + 1
+
+    tx = Transaction(
+        sender=sender,
+        frames=[
+            Frame.verify(),
+            Frame.expiry(
+                data=Bytes(expiry.to_bytes(Spec.EXPIRY_DATA_LENGTH, "big")),
+                execution_gas=expiry_verifier_gas(fork),
+            ),
+            Frame.sender(target=target, code=target_code),
+        ],
+        error=TransactionException.TYPE_6_INVALID_FRAME_EXECUTION,
+    ).resolve_frames(fork)
+
+    state_test(
+        env=Environment(timestamp=BLOCK_TIMESTAMP),
+        pre=pre,
+        tx=tx,
+        post={
+            Spec.EXPIRY_VERIFIER: Account.NONEXISTENT,
+            sender: Account(nonce=0),
+            target: Account(storage={SLOT_EXECUTED: 0}),
+        },
+    )
+
+
+@pytest.mark.exception_test
 def test_expiry_verifier_as_proof_verifier(
     state_test: StateTestFiller,
     pre: Alloc,
