@@ -13,14 +13,23 @@ from typing import Dict, List
 import pytest
 from execution_testing import (
     Account,
+    Address,
     Alloc,
+    BalAccountExpectation,
+    BalStorageChange,
+    BalStorageSlot,
+    BlockAccessListExpectation,
+    Bytecode,
     Bytes,
     CodeGasMeasure,
     Conditional,
     Environment,
     Fork,
     Frame,
+    FrameOutcome,
     GasFee,
+    Hash,
+    Header,
     Op,
     Opcode,
     StateTestFiller,
@@ -31,6 +40,7 @@ from execution_testing import (
 from .helpers import (
     APPROVE_ALL,
     BASE_FEE,
+    CURRENT_FRAME_INDEX,
     PRIORITY_FEE,
     fee_budget,
 )
@@ -1161,5 +1171,254 @@ def test_sender_creation_shortfall_halts_payment_approval(
                 balance=FUNDS,
                 storage={0: call.gas_cost(fork) + inner_call_gas},
             ),
+        },
+    )
+
+
+SLOT_PAID = 0x01
+"""Slot in which the token records what the sender paid the sponsor."""
+
+SLOT_RAN = 0x02
+"""Slot the frame after the payment sets once it runs."""
+
+PRICE = 0x1234
+"""What the sponsor asks the sender to pay it for the transaction."""
+
+SLOT_WRITTEN = 0x01
+"""Slot a payer writes before it approves."""
+
+
+TOKEN_CODE = Op.SSTORE(SLOT_PAID, Op.CALLDATALOAD(0))
+"""Code of the token, which records the amount it is called with."""
+
+
+def sponsor_code(token: Address) -> Bytecode:
+    """
+    Return the code of a sponsor that approves payment once the next
+    frame calls the token with the price, as the sponsor of the EIP's
+    Example 3 does.
+    """
+    next_frame = Op.ADD(1, CURRENT_FRAME_INDEX)
+    next_frame_pays = Op.AND(
+        Op.EQ(
+            Op.FRAMEPARAM(next_frame, Spec.FRAMEPARAM_RESOLVED_TARGET), token
+        ),
+        Op.EQ(Op.FRAMEDATALOAD(0, next_frame), PRICE),
+    )
+    # A scope of zero approves nothing, which invalidates the transaction.
+    return Op.APPROVE(0, 0, Op.MUL(Spec.APPROVE_PAYMENT, next_frame_pays))
+
+
+@pytest.mark.exception_test
+@pytest.mark.parametrize("next_frame", ["other_target", "other_data"])
+def test_sponsor_refuses_a_next_frame_that_is_not_the_payment(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    next_frame: str,
+) -> None:
+    """
+    Follow the sponsor's frame with one that is not the sender's payment
+    to it, by its target or by its data: the sponsor approves nothing,
+    and the transaction is invalid.
+    """
+    sender = pre.fund_eoa(amount=FUNDS)
+    token = pre.deploy_contract(code=TOKEN_CODE)
+    sponsor = pre.deploy_contract(code=sponsor_code(token), balance=FUNDS)
+
+    if next_frame == "other_target":
+        target, amount = pre.deploy_contract(code=TOKEN_CODE), PRICE
+    elif next_frame == "other_data":
+        target, amount = token, PRICE - 1
+    else:
+        raise ValueError(next_frame)
+
+    state_test(
+        pre=pre,
+        tx=Transaction(
+            sender=sender,
+            frames=[
+                Frame.verify(flags=Spec.APPROVE_EXECUTION),
+                Frame.verify(flags=Spec.APPROVE_PAYMENT, target=sponsor),
+                Frame.sender(target=target, data=Hash(amount)),
+            ],
+            error=TransactionException.TYPE_6_INVALID_FRAME_EXECUTION,
+        ),
+        post={
+            sender: Account(nonce=0, balance=FUNDS),
+            sponsor: Account(balance=FUNDS),
+            target: Account(storage={}),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "payment",
+    [
+        "paid",
+        "unrolled",
+        "execution_gas_short",
+        "state_gas_short",
+        "value_unpaid",
+    ],
+)
+def test_sponsor_checks_the_next_frame_before_approving(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    payment: str,
+) -> None:
+    """
+    Have a sponsor approve payment once the next frame is the sender's
+    payment to it, with the right target and data, as the sponsor of the
+    EIP's Example 3 does, and build that frame so that the payment does
+    not last.
+
+    The sender chooses every frame's flags, budgets and value. A payment
+    frame opening an atomic batch is unrolled when the batch's last
+    frame reverts, one with too small a budget in either dimension
+    halts, and one with a value its sender cannot pay reverts. Each way
+    the sponsor stays the payer, and the sender's later frame runs at
+    the sponsor's cost.
+    """
+    sender = pre.fund_eoa(amount=FUNDS)
+    token = pre.deploy_contract(code=TOKEN_CODE)
+    body_code = Op.SSTORE(SLOT_RAN, 1)
+    body = pre.deploy_contract(code=body_code)
+    approves = sponsor_code(token)
+    sponsor = pre.deploy_contract(code=approves, balance=FUNDS)
+
+    pay = dict(target=token, data=Hash(PRICE), code=TOKEN_CODE)
+    # A payment that is undone or runs out of state gas leaves a read.
+    read_only = BalAccountExpectation(
+        storage_changes=[], storage_reads=[SLOT_PAID]
+    )
+    written = BalStorageSlot(
+        slot=SLOT_PAID,
+        slot_changes=[
+            BalStorageChange(block_access_index=1, post_value=PRICE)
+        ],
+    )
+    if payment == "paid":
+        payment_frames = [Frame.sender(**pay)]
+        token_access = BalAccountExpectation(storage_changes=[written])
+    elif payment == "unrolled":
+        reverts = Op.REVERT(0, 0)
+        payment_frames = [
+            Frame.sender(
+                **pay,
+                flags=Spec.ATOMIC_BATCH_FLAG,
+                outcome=FrameOutcome.UNROLLED,
+            ),
+            Frame.sender(
+                target=pre.deploy_contract(code=reverts),
+                code=reverts,
+                outcome=FrameOutcome.REVERT,
+            ),
+        ]
+        token_access = read_only
+    elif payment == "execution_gas_short":
+        entry_gas = fork.frame_entry_gas_calculator()(target_warm=False)
+        payment_frames = [
+            Frame.sender(**pay, gas_limit=entry_gas, outcome=FrameOutcome.HALT)
+        ]
+        # The entry charge alone reaches the token, whose first
+        # instruction halts.
+        token_access = BalAccountExpectation.empty()
+    elif payment == "state_gas_short":
+        payment_frames = [
+            Frame.sender(
+                **pay,
+                state_gas_limit=TOKEN_CODE.state_cost(fork) - 1,
+                outcome=FrameOutcome.HALT,
+            )
+        ]
+        token_access = read_only
+    elif payment == "value_unpaid":
+        # The frame reverts before its target runs.
+        payment_frames = [
+            Frame.sender(
+                target=token,
+                data=Hash(PRICE),
+                value=FUNDS + 1,
+                outcome=FrameOutcome.REVERT,
+            )
+        ]
+        token_access = BalAccountExpectation.empty()
+    else:
+        raise ValueError(payment)
+
+    tx = Transaction(
+        sender=sender,
+        frames=[
+            Frame.verify(flags=Spec.APPROVE_EXECUTION),
+            Frame.verify(
+                flags=Spec.APPROVE_PAYMENT, target=sponsor, code=approves
+            ),
+            *payment_frames,
+            Frame.sender(target=body, code=body_code),
+        ],
+    ).resolve_frames(fork, payer=sponsor)
+    settlement = tx.frame_settlement(fork)
+
+    state_test(
+        pre=pre,
+        tx=tx,
+        post={
+            token: Account(
+                storage={SLOT_PAID: PRICE if payment == "paid" else 0}
+            ),
+            body: Account(storage={SLOT_RAN: 1}),
+            # The sponsor pays the whole fee, and the sender none of it.
+            sponsor: Account(
+                balance_change=-GasFee(tx, gas=settlement.payer_gas_used())
+            ),
+            sender: Account(nonce=1, balance_change=0),
+        },
+        expected_block_access_list=BlockAccessListExpectation(
+            account_expectations={token: token_access}
+        ),
+        blockchain_test_header_verify=Header(
+            gas_used=settlement.block_header_gas_used()
+        ),
+    )
+
+
+def test_payer_writes_storage_before_approving_in_default_frame(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+) -> None:
+    """
+    Have a payer write storage and then approve payment in a `DEFAULT`
+    frame: the frame is not static, so the write happens, and it stays,
+    since `APPROVE` ends the frame successfully.
+    """
+    sender = pre.fund_eoa(amount=FUNDS)
+    payer_code = Op.SSTORE(SLOT_WRITTEN, 1) + Op.APPROVE(
+        0, 0, Spec.APPROVE_PAYMENT
+    )
+    payer = pre.deploy_contract(code=payer_code, balance=FUNDS)
+
+    tx = Transaction(
+        sender=sender,
+        frames=[
+            Frame.verify(flags=Spec.APPROVE_EXECUTION),
+            Frame.default(
+                flags=Spec.APPROVE_PAYMENT, target=payer, code=payer_code
+            ),
+        ],
+    ).resolve_frames(fork, payer=payer)
+
+    state_test(
+        pre=pre,
+        tx=tx,
+        post={
+            payer: Account(
+                storage={SLOT_WRITTEN: 1},
+                balance_change=-GasFee(
+                    tx, gas=tx.frame_settlement(fork).payer_gas_used()
+                ),
+            ),
+            sender: Account(nonce=1, balance_change=0),
         },
     )
