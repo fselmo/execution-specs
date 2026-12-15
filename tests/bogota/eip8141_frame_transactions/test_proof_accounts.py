@@ -35,6 +35,7 @@ from execution_testing import (
     P256Signer,
     Signer,
     StateTestFiller,
+    Storage,
     Transaction,
     TransactionException,
     compute_create2_address,
@@ -218,6 +219,26 @@ def account_code(
     )
 
 
+def self_destructing_account_code(
+    owner: Owner, scope: int, beneficiary: Address | Bytecode
+) -> Bytecode:
+    """
+    Return the code of an account of `owner` that approves `scope` as
+    `account_code` does, and self-destructs when called with calldata.
+    """
+    approve = Conditional(
+        condition=claim_holds(owner, Op.TXPARAM(Spec.TXPARAM_SIG_HASH)),
+        if_true=Op.APPROVE(0, 0, scope),
+        if_false=Op.REVERT(0, 0),
+    )
+    # A `VERIFY` frame calls the account without calldata.
+    return Conditional(
+        condition=Op.CALLDATASIZE,
+        if_true=Op.SELFDESTRUCT(beneficiary),
+        if_false=approve,
+    )
+
+
 def attested_hash(account: Address, digest: Hash) -> Hash:
     """Return the hash the owner signs to attest `digest` to `account`."""
     return Hash(Bytes(bytes(account) + bytes(digest)).keccak256())
@@ -335,16 +356,8 @@ def test_self_destructed_new_account_replays_its_transaction(
     """
     owner = make_owner("secp256k1", pre, 1)
     beneficiary = pre.fund_eoa(amount=1)
-    approve = Conditional(
-        condition=claim_holds(owner, Op.TXPARAM(Spec.TXPARAM_SIG_HASH)),
-        if_true=Op.APPROVE(0, 0, Spec.APPROVE_EXECUTION),
-        if_false=Op.REVERT(0, 0),
-    )
-    # A `VERIFY` frame calls the account without calldata.
-    code = Conditional(
-        condition=Op.CALLDATASIZE,
-        if_true=Op.SELFDESTRUCT(beneficiary),
-        if_false=approve,
+    code = self_destructing_account_code(
+        owner, Spec.APPROVE_EXECUTION, beneficiary
     )
     initcode = Initcode(deploy_code=code)
     factory = fork.deterministic_factory_contract_address()
@@ -380,6 +393,121 @@ def test_self_destructed_new_account_replays_its_transaction(
             sender: Account.NONEXISTENT,
             # Each inclusion counts once.
             counter: Account(storage={SLOT_EXECUTED: 2}),
+        },
+    )
+
+
+SLOT_PAID_RUNS = 0x01
+"""Slot counting the copies that left the sender poorer than before."""
+
+SLOT_LAST_BALANCE = 0x02
+"""Slot holding the sender's balance the previous check found."""
+
+
+@pytest.mark.execute(
+    pytest.mark.skip(
+        reason="a node takes each transaction hash once, so the second "
+        "copy cannot land"
+    )
+)
+@pytest.mark.parametrize(
+    "beneficiary_is_sender",
+    [
+        pytest.param(True, id="beneficiary_is_sender"),
+        pytest.param(
+            False, id="other_beneficiary", marks=pytest.mark.exception_test
+        ),
+    ],
+)
+def test_self_destructed_sender_pays_for_its_own_replay(
+    blockchain_test: BlockchainTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    beneficiary_is_sender: bool,
+) -> None:
+    """
+    Include one self-paid frame transaction in two blocks: it deploys
+    its sender, which pays for it and then self-destructs.
+
+    The deleted sender's nonce returns to zero, and EIP-8246 leaves it
+    its balance. Naming itself as beneficiary, it keeps enough to pay
+    again, so the second copy is valid. Naming another, it holds only the
+    payer's refund, which is less than the maximum cost: its balance, not
+    its nonce, stops the second copy.
+    """
+    funding = 10**18
+    owner = make_owner("secp256k1", pre, 1)
+    beneficiary = Op.ADDRESS if beneficiary_is_sender else pre.fund_eoa(1)
+    code = self_destructing_account_code(
+        owner, Spec.APPROVE_EXECUTION_AND_PAYMENT, beneficiary
+    )
+    initcode = Initcode(deploy_code=code)
+    factory = fork.deterministic_factory_contract_address()
+    assert factory is not None
+    sender = compute_create2_address(factory, SALT, initcode)
+    pre.fund_address(sender, funding)
+
+    def copy(error: Optional[TransactionException] = None) -> Transaction:
+        return Transaction(
+            sender=sender,
+            nonce=0,
+            frames=[
+                owner.proof(),
+                Frame.default(
+                    target=factory,
+                    data=bytes(SALT) + bytes(initcode),
+                    **DEPLOY_GAS,
+                ),
+                Frame.verify(),
+                Frame.sender(data=b"\x01"),
+            ],
+            error=error,
+        )
+
+    # Counts a copy when the sender is poorer than at the check before
+    # it, or than its funding. A copy's own frames would run before its
+    # settlement, so a transaction of its own reads the settled balance.
+    witness = pre.deploy_contract(
+        Op.SSTORE(
+            SLOT_PAID_RUNS,
+            Op.ADD(
+                Op.SLOAD(SLOT_PAID_RUNS),
+                Op.LT(Op.BALANCE(sender), Op.SLOAD(SLOT_LAST_BALANCE)),
+            ),
+        )
+        + Op.SSTORE(SLOT_LAST_BALANCE, Op.BALANCE(sender))
+        + Op.STOP,
+        storage={SLOT_LAST_BALANCE: funding},
+    )
+    checker = pre.fund_eoa()
+
+    def check() -> Transaction:
+        return Transaction(sender=checker, to=witness)
+
+    # If EIP-6780 comes to apply per frame (EIPs PR 12898), the sender
+    # keeps its code and nonce 2, and the second copy fails in both
+    # cases with `NONCE_MISMATCH_TOO_LOW`.
+    blocks = [Block(txs=[copy(), check()])]
+    if beneficiary_is_sender:
+        blocks.append(Block(txs=[copy(), check()]))
+    else:
+        blocks.append(
+            Block(
+                txs=[copy(error=INVALID_EXECUTION)],
+                exception=INVALID_EXECUTION,
+            )
+        )
+
+    witness_storage = Storage()
+    witness_storage[SLOT_PAID_RUNS] = 2 if beneficiary_is_sender else 1
+    witness_storage.set_expect_any(SLOT_LAST_BALANCE)
+    blockchain_test(
+        pre=pre,
+        blocks=blocks,
+        post={
+            # Deleted, yet left holding a balance.
+            sender: Account(nonce=0, code=b"", storage={}),
+            witness: Account(storage=witness_storage),
         },
     )
 
