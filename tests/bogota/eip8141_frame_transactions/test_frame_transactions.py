@@ -9,11 +9,12 @@ basic invalid-transaction cases. Exhaustive edge-case coverage is left
 for follow-up work.
 """
 
-from typing import Callable
+from typing import Callable, Tuple
 
 import pytest
 from execution_testing import (
     Account,
+    Address,
     Alloc,
     Bytecode,
     Bytes,
@@ -23,7 +24,9 @@ from execution_testing import (
     FrameOutcome,
     GasFee,
     Op,
+    Opcode,
     StateTestFiller,
+    Storage,
     Transaction,
     TransactionException,
 )
@@ -844,4 +847,291 @@ def test_refused_approval_charges_memory_expansion(
                 storage={SLOT_CALL_OUTCOME: 0, SLOT_EXECUTED: 1},
             ),
         },
+    )
+
+
+SLOT_ORIGIN = 0x03
+SLOT_CALLER = 0x04
+SLOT_ORIGIN_CODE_SIZE = 0x05
+
+READ_ORIGIN = (
+    Op.MSTORE(0, Op.ORIGIN)
+    + Op.MSTORE(32, Op.CALLER)
+    # One more than the size, so that an origin without code shows too.
+    + Op.MSTORE(64, Op.ADD(1, Op.EXTCODESIZE(Op.ORIGIN)))
+)
+"""Code reading `ORIGIN`, `CALLER` and the origin's code size to memory."""
+
+STORE_ORIGIN_READINGS = (
+    Op.SSTORE(SLOT_ORIGIN, Op.MLOAD(0))
+    + Op.SSTORE(SLOT_CALLER, Op.MLOAD(32))
+    + Op.SSTORE(SLOT_ORIGIN_CODE_SIZE, Op.MLOAD(64))
+)
+"""Code storing what `READ_ORIGIN` read."""
+
+CONTRACT_SENDER_CODE = Op.APPROVE(0, 0, Spec.APPROVE_EXECUTION_AND_PAYMENT)
+"""Code of a sender that approves whatever calls it."""
+
+
+def frame_origin(mode: int, sender: Address) -> Tuple[Address, int]:
+    """
+    Return the `ORIGIN` of a frame of `mode` in a transaction of the
+    contract `sender`, and the size of the code at that address.
+    """
+    if mode == Spec.MODE_SENDER:
+        return sender, len(CONTRACT_SENDER_CODE)
+    elif mode == Spec.MODE_DEFAULT:
+        return Address(Spec.ENTRY_POINT), 0
+    raise ValueError(mode)
+
+
+ORIGIN_FRAME_MODES = [
+    pytest.param(Spec.MODE_SENDER, id="sender_frame"),
+    pytest.param(Spec.MODE_DEFAULT, id="default_frame"),
+]
+
+
+@pytest.mark.parametrize(
+    "follows_the_other_caller",
+    [False, True],
+    ids=["after_the_approval", "after_a_frame_of_the_other_caller"],
+)
+@pytest.mark.parametrize("mode", ORIGIN_FRAME_MODES)
+def test_origin_and_caller_of_a_contract_sender(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    mode: int,
+    follows_the_other_caller: bool,
+) -> None:
+    """
+    Read `ORIGIN` and `CALLER` in the frames of a transaction whose
+    sender is a contract.
+
+    Both are the frame's caller: the sender in a `SENDER` frame, so an
+    origin that has code, and `ENTRY_POINT`, which has none, in a
+    `DEFAULT` frame. Each frame has its own, whatever the caller of the
+    frame before it was.
+    """
+    sender = pre.deploy_contract(code=CONTRACT_SENDER_CODE, balance=10**18)
+    probe = pre.deploy_contract(code=READ_ORIGIN + STORE_ORIGIN_READINGS)
+    origin, origin_code_size = frame_origin(mode, sender)
+
+    frames = [Frame.verify(code=CONTRACT_SENDER_CODE)]
+    if follows_the_other_caller:
+        if mode == Spec.MODE_SENDER:
+            other_mode = Spec.MODE_DEFAULT
+        elif mode == Spec.MODE_DEFAULT:
+            other_mode = Spec.MODE_SENDER
+        else:
+            raise ValueError(mode)
+        frames.append(
+            Frame(
+                mode=other_mode,
+                target=pre.deploy_contract(code=Op.STOP),
+                code=Op.STOP,
+            )
+        )
+    frames.append(
+        Frame(
+            mode=mode,
+            target=probe,
+            pin_gas=False,
+            state_gas_used=STORE_ORIGIN_READINGS.state_cost(fork),
+        )
+    )
+
+    state_test(
+        pre=pre,
+        tx=Transaction(sender=sender, nonce=1, frames=frames).resolve_frames(
+            fork, pin_total_gas=False
+        ),
+        post={
+            probe: Account(
+                storage={
+                    SLOT_ORIGIN: origin,
+                    SLOT_CALLER: origin,
+                    SLOT_ORIGIN_CODE_SIZE: origin_code_size + 1,
+                }
+            ),
+        },
+    )
+
+
+def test_verify_frame_origin_after_a_sender_frame(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+) -> None:
+    """
+    Have a payer approve in a `VERIFY` frame that follows a `SENDER`
+    frame, and only if `ORIGIN` and `CALLER` are both `ENTRY_POINT`: the
+    sender that the frame before it had as origin does not carry over.
+    """
+    sender = pre.fund_eoa()
+    body = pre.deploy_contract(code=Op.SSTORE(SLOT_EXECUTED, 1))
+    called_by_entry_point = Op.AND(
+        Op.EQ(Op.ORIGIN, Spec.ENTRY_POINT), Op.EQ(Op.CALLER, Spec.ENTRY_POINT)
+    )
+    # A scope of zero approves nothing, which invalidates the transaction.
+    payer_code = Op.APPROVE(
+        0, 0, Op.MUL(Spec.APPROVE_PAYMENT, called_by_entry_point)
+    )
+    payer = pre.deploy_contract(code=payer_code, balance=10**18)
+
+    tx = Transaction(
+        sender=sender,
+        frames=[
+            Frame.verify(flags=Spec.APPROVE_EXECUTION),
+            Frame.sender(target=body, code=Op.SSTORE(SLOT_EXECUTED, 1)),
+            Frame.verify(
+                flags=Spec.APPROVE_PAYMENT, target=payer, code=payer_code
+            ),
+        ],
+    ).resolve_frames(fork, payer=payer)
+
+    state_test(
+        pre=pre,
+        tx=tx,
+        post={
+            body: Account(storage={SLOT_EXECUTED: 1}),
+            sender: Account(nonce=1),
+        },
+    )
+
+
+@pytest.mark.with_all_call_opcodes
+@pytest.mark.parametrize("mode", ORIGIN_FRAME_MODES)
+def test_origin_of_a_contract_sender_in_a_nested_call(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    mode: int,
+    call_opcode: Opcode,
+) -> None:
+    """
+    Read `ORIGIN` and `CALLER` one call below the frames of a transaction
+    whose sender is a contract: `ORIGIN` is still the frame's caller,
+    whichever instruction makes the call, while `CALLER` is whatever that
+    instruction makes it.
+    """
+    sender = pre.deploy_contract(code=CONTRACT_SENDER_CODE, balance=10**18)
+    reader = pre.deploy_contract(code=READ_ORIGIN + Op.RETURN(0, 96))
+    # A failed call leaves the memory zeroed, which no expected word is.
+    forwarder = pre.deploy_contract(
+        code=Op.POP(call_opcode(address=reader, ret_offset=0, ret_size=96))
+        + STORE_ORIGIN_READINGS
+        + Op.STOP
+    )
+    origin, origin_code_size = frame_origin(mode, sender)
+    if call_opcode == Op.DELEGATECALL:
+        # The reader runs as the forwarder, with the forwarder's caller.
+        caller = origin
+    elif call_opcode in (Op.CALL, Op.CALLCODE, Op.STATICCALL):
+        caller = forwarder
+    else:
+        raise ValueError(call_opcode)
+
+    tx = Transaction(
+        sender=sender,
+        nonce=1,
+        frames=[
+            Frame.verify(code=CONTRACT_SENDER_CODE),
+            Frame(
+                mode=mode,
+                target=forwarder,
+                pin_gas=False,
+                state_gas_used=STORE_ORIGIN_READINGS.state_cost(fork),
+            ),
+        ],
+    ).resolve_frames(fork, pin_total_gas=False)
+
+    state_test(
+        pre=pre,
+        tx=tx,
+        post={
+            forwarder: Account(
+                storage={
+                    SLOT_ORIGIN: origin,
+                    SLOT_CALLER: caller,
+                    SLOT_ORIGIN_CODE_SIZE: origin_code_size + 1,
+                }
+            ),
+        },
+    )
+
+
+@pytest.mark.with_all_call_opcodes(
+    # The nested call records what it sees in the sender's storage.
+    selector=lambda call_opcode: call_opcode != Op.STATICCALL
+)
+def test_sender_frame_calls_the_sender_as_itself(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    call_opcode: Opcode,
+) -> None:
+    """
+    Target a `SENDER` frame at the sender, a contract, and have it call
+    itself: its code runs with `CALLER` and `ORIGIN` equal to `ADDRESS`,
+    in the frame and in the nested call alike, so a check that a call
+    comes from the account itself holds for any such frame.
+    """
+    storage = Storage()
+    # A `VERIFY` frame calls without calldata, the frame with one byte,
+    # and the sender itself with two.
+    in_frame = (
+        Op.SSTORE(
+            storage.store_next(1, "caller"), Op.EQ(Op.CALLER, Op.ADDRESS)
+        )
+        + Op.SSTORE(
+            storage.store_next(1, "origin"), Op.EQ(Op.ORIGIN, Op.ADDRESS)
+        )
+        + Op.SSTORE(
+            storage.store_next(1, "nested call"),
+            call_opcode(address=Op.ADDRESS, args_size=2),
+        )
+        + Op.STOP
+    )
+    in_call = (
+        Op.SSTORE(
+            storage.store_next(1, "nested caller"),
+            Op.EQ(Op.CALLER, Op.ADDRESS),
+        )
+        + Op.SSTORE(
+            storage.store_next(1, "nested origin"),
+            Op.EQ(Op.ORIGIN, Op.ADDRESS),
+        )
+        + Op.STOP
+    )
+    sender_code = Conditional(
+        condition=Op.CALLDATASIZE,
+        if_true=Conditional(
+            condition=Op.EQ(Op.CALLDATASIZE, 1),
+            if_true=in_frame,
+            if_false=in_call,
+        ),
+        if_false=CONTRACT_SENDER_CODE,
+    )
+    sender = pre.deploy_contract(code=sender_code, balance=10**18)
+
+    tx = Transaction(
+        sender=sender,
+        nonce=1,
+        frames=[
+            Frame.verify(pin_gas=False),
+            Frame.sender(
+                data=b"\x01",
+                gas_limit=500_000,
+                state_gas_limit=1_000_000,
+                pin_gas=False,
+                state_gas_used=(in_frame + in_call).state_cost(fork),
+            ),
+        ],
+    ).resolve_frames(fork, pin_total_gas=False)
+
+    state_test(
+        pre=pre,
+        tx=tx,
+        post={sender: Account(nonce=2, storage=storage)},
     )
