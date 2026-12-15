@@ -20,11 +20,13 @@ from execution_testing import (
     Account,
     Address,
     Alloc,
+    CodeGasMeasure,
     Conditional,
     Fork,
     Frame,
     FrameOutcome,
     Op,
+    Opcode,
     StateTestFiller,
     Transaction,
     TransactionException,
@@ -911,5 +913,235 @@ def test_reversion_restores_charge_ownership(
         post={
             sender: Account(nonce=1),
             worker: Account(storage={SLOT_CREATED: 0, SLOT_SECOND: 1}),
+        },
+    )
+
+
+CALLEE_SLOTS = (1, 2, 3)
+"""Slots a callee creates, each charged to the frame's state gas pool."""
+
+CALLEE_CODE = sum(Op.SSTORE(slot, 1) for slot in CALLEE_SLOTS) + Op.STOP
+"""Code of a callee whose state gas is all storage creation."""
+
+SLOT_CALL_RESULT = 0x0A
+"""Slot a caller records its call's result in, set before the test."""
+
+SLOT_MEASURED = 0x0B
+"""Slot recording execution gas measured with `GAS`."""
+
+SLOT_MEASURED_IN_CALL = 0x0C
+"""Slot recording the same measurement, made one call below the frame."""
+
+SENTINEL = 0xDEAD
+
+
+@pytest.mark.parametrize(
+    "state_gas_limit_delta",
+    [
+        pytest.param(0, id="exact_budget"),
+        pytest.param(-1, id="one_below"),
+    ],
+)
+@pytest.mark.parametrize(
+    "call_gas_factor",
+    [
+        pytest.param(1, id="exact_call_gas"),
+        pytest.param(4, id="ample_call_gas"),
+    ],
+)
+def test_call_gas_neither_bounds_nor_pays_state_gas(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    call_gas_factor: int,
+    state_gas_limit_delta: int,
+) -> None:
+    """
+    Call a contract that creates storage with exactly the execution gas
+    of its code, or several times that, in a frame whose state budget is
+    exactly the callee's state cost, or one unit less.
+
+    The callee's state gas comes from the frame's pool. The call's gas
+    does not bound it, so the exact budget is enough whatever the call
+    was given. Nor does the call's gas pay for it: one unit short, the
+    callee halts exceptionally at its last creation and burns all the
+    gas it was given, while the frame carries on and reports no state
+    gas.
+    """
+    sender = pre.fund_eoa()
+    callee = pre.deploy_contract(code=CALLEE_CODE)
+    succeeds = state_gas_limit_delta >= 0
+    callee_execution_gas = CALLEE_CODE.execution_cost(fork)
+    call_gas = call_gas_factor * callee_execution_gas
+    record_call = Op.SSTORE(
+        SLOT_CALL_RESULT,
+        Op.CALL(gas=call_gas, address=callee, address_warm=False),
+        key_warm=False,
+        original_value=SENTINEL,
+        current_value=SENTINEL,
+        new_value=1 if succeeds else 0,
+    )
+    # Both slots hold a value already, so the caller spends no state gas.
+    caller = pre.deploy_contract(
+        code=CodeGasMeasure(code=record_call, sstore_key=SLOT_MEASURED),
+        storage={SLOT_CALL_RESULT: SENTINEL, SLOT_MEASURED: SENTINEL},
+    )
+    state_gas = CALLEE_CODE.state_cost(fork)
+
+    tx = Transaction(
+        sender=sender,
+        frames=[
+            Frame.verify(),
+            Frame.default(
+                target=caller,
+                gas_limit=1_000_000,
+                state_gas_limit=state_gas + state_gas_limit_delta,
+                state_gas_used=state_gas if succeeds else 0,
+                pin_gas=False,
+            ),
+        ],
+    ).resolve_frames(fork, pin_total_gas=False)
+
+    state_test(
+        pre=pre,
+        tx=tx,
+        post={
+            caller: Account(
+                storage={
+                    SLOT_CALL_RESULT: 1 if succeeds else 0,
+                    # A halt burns what the call was given, a revert
+                    # would not.
+                    SLOT_MEASURED: record_call.execution_cost(fork)
+                    + (callee_execution_gas if succeeds else call_gas),
+                }
+            ),
+            callee: Account(
+                storage=dict.fromkeys(CALLEE_SLOTS, 1) if succeeds else {}
+            ),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "spare_slots",
+    [1, 0],
+    ids=["budget_covers_both", "budget_covers_the_callee"],
+)
+def test_callee_spends_the_state_gas_its_caller_needs(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    spare_slots: int,
+) -> None:
+    """
+    Have a frame's code call a contract that creates storage and then
+    create a slot of its own, with a state budget that covers both, or
+    the callee's slots alone.
+
+    The pool is the frame's, not the call's: capping the call's gas
+    reserves nothing for the caller. Once the callee has spent the pool,
+    the caller's own storage creation halts the frame exceptionally.
+    """
+    sender = pre.fund_eoa()
+    callee = pre.deploy_contract(code=CALLEE_CODE)
+    create_slot = Op.SSTORE(SLOT_CREATED, 1)
+    caller = pre.deploy_contract(
+        code=Op.POP(
+            Op.CALL(gas=CALLEE_CODE.execution_cost(fork), address=callee)
+        )
+        + create_slot
+        + Op.STOP
+    )
+    succeeds = spare_slots > 0
+    state_gas = CALLEE_CODE.state_cost(fork) + (
+        spare_slots * create_slot.state_cost(fork)
+    )
+
+    tx = Transaction(
+        sender=sender,
+        frames=[
+            Frame.verify(),
+            Frame.default(
+                target=caller,
+                state_gas_limit=state_gas,
+                state_gas_used=state_gas if succeeds else None,
+                pin_gas=succeeds is False,
+                outcome=FrameOutcome.SUCCESS
+                if succeeds
+                else FrameOutcome.HALT,
+            ),
+        ],
+    ).resolve_frames(fork, pin_total_gas=False)
+
+    state_test(
+        pre=pre,
+        tx=tx,
+        post={
+            caller: Account(storage={SLOT_CREATED: 1 if succeeds else 0}),
+            callee: Account(
+                storage=dict.fromkeys(CALLEE_SLOTS, 1) if succeeds else {}
+            ),
+        },
+    )
+
+
+@pytest.mark.with_all_call_opcodes(
+    # The nested call records its measurement in storage.
+    selector=lambda call_opcode: call_opcode != Op.STATICCALL
+)
+def test_gas_opcode_does_not_report_state_gas(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    call_opcode: Opcode,
+) -> None:
+    """
+    Measure a storage creation with `GAS` before and after it, in a
+    frame's code and in a call that code makes to itself: the difference
+    is the creation's execution gas alone, since its state gas is drawn
+    from the frame's pool, which `GAS` does not report at any depth.
+    """
+    sender = pre.fund_eoa()
+    create_in_frame = Op.SSTORE(SLOT_CREATED, 1)
+    create_in_call = Op.SSTORE(SLOT_SECOND, 1)
+    # The frame calls the worker without calldata.
+    worker_code = Conditional(
+        condition=Op.CALLDATASIZE,
+        if_true=CodeGasMeasure(
+            code=create_in_call, sstore_key=SLOT_MEASURED_IN_CALL
+        ),
+        if_false=CodeGasMeasure(code=create_in_frame, sstore_key=SLOT_MEASURED)
+        + call_opcode(address=Op.ADDRESS, args_size=1),
+    )
+    worker = pre.deploy_contract(code=worker_code)
+    # The two creations, and the two slots recording the measurements.
+    state_gas = 2 * (create_in_frame + create_in_call).state_cost(fork)
+
+    tx = Transaction(
+        sender=sender,
+        frames=[
+            Frame.verify(),
+            Frame.default(
+                target=worker,
+                gas_limit=1_000_000,
+                state_gas_limit=state_gas,
+                state_gas_used=state_gas,
+                pin_gas=False,
+            ),
+        ],
+    ).resolve_frames(fork, pin_total_gas=False)
+
+    state_test(
+        pre=pre,
+        tx=tx,
+        post={
+            worker: Account(
+                storage={
+                    SLOT_CREATED: 1,
+                    SLOT_MEASURED: create_in_frame.execution_cost(fork),
+                    SLOT_SECOND: 1,
+                    SLOT_MEASURED_IN_CALL: create_in_call.execution_cost(fork),
+                }
+            ),
         },
     )
