@@ -302,7 +302,7 @@ def test_frameparam_atomic_batch_set(
     """
     Read the atomic batch flag of a frame that carries it back as one
     through `FRAMEPARAM`, both via the dedicated selector and the raw
-    flags.
+    flags, and not in the frame's allowed scope.
 
     A flagged frame cannot be the transaction's last, so a `DEFAULT`
     frame targeting the sender trails the batch.
@@ -313,6 +313,10 @@ def test_frameparam_atomic_batch_set(
             SLOT_RESULT, Op.FRAMEPARAM(2, Spec.FRAMEPARAM_ATOMIC_BATCH)
         )
         + Op.SSTORE(SLOT_RESULT + 1, Op.FRAMEPARAM(2, Spec.FRAMEPARAM_FLAGS))
+        + Op.SSTORE(
+            SLOT_RESULT + 2,
+            Op.ISZERO(Op.FRAMEPARAM(2, Spec.FRAMEPARAM_ALLOWED_SCOPE)),
+        )
         + Op.STOP
     )
 
@@ -339,6 +343,7 @@ def test_frameparam_atomic_batch_set(
                 storage={
                     SLOT_RESULT: 1,
                     SLOT_RESULT + 1: Spec.ATOMIC_BATCH_FLAG,
+                    SLOT_RESULT + 2: 1,
                 }
             )
         },
