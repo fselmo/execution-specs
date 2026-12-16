@@ -11,13 +11,12 @@ state_tests/stStaticCall/static_CallEcrecover2Filler.json
 state_tests/stStaticCall/static_CallEcrecoverCheckLengthFiller.json
 state_tests/stStaticCall/static_CallEcrecoverCheckLengthWrongVFiller.json
 
-@manually-enhanced: Do not overwrite. Merged; signer is a constant.
+@manually-enhanced: Do not overwrite. Merged; the sender is the signer.
 """
 
 import pytest
 from execution_testing import (
     Account,
-    Address,
     Alloc,
     Fork,
     StateTestFiller,
@@ -33,13 +32,8 @@ GAS_MARGIN = 10_000
 MESSAGE_HASH = (
     0x18C547E4F7B0F325AD1E56F57E26C745B09A3E503D86E00E5255FF7F715D3D1C
 )
-SIGNATURE_R = (
-    0x73B1693892219D736CABA55BDB67216E485557EA6B6AF75F37096C9AA6A5A75F
-)
-SIGNATURE_S = (
-    0xEEB940B1D03B21E36B0E47E79769F095FE2AB855BD91E3A38756B7D75A9C4549
-)
-SIGNER = Address(0xA94F5374FCE5EDBC8E2A8697C15331677E6EBF0B)
+INVALID_V = 29
+SECP256K1N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
 SENTINEL = 0x1122334455667788990011223344556677889900112233445566778899001122
 OUTPUT_SLOT = 0
 RECOVERED_SLOT = 1
@@ -61,23 +55,25 @@ MSIZE_SLOT = 3
 )
 @pytest.mark.valid_from("Cancun")
 @pytest.mark.parametrize(
-    "gas_offset, v, misaligned, ret_offset, succeeds, recovers",
+    "gas_offset, valid_v, misaligned, ret_offset, succeeds, recovers",
     [
         pytest.param(
-            GAS_MARGIN, 28, False, 0x80, True, True,
+            GAS_MARGIN, True, False, 0x80, True, True,
             id="complete_return_value",
         ),
-        pytest.param(0, 28, False, 0x80, True, True, id="gas3000"),
-        pytest.param(-1, 28, False, 0x80, False, False, id="gas2999"),
-        pytest.param(None, 28, False, 0x80, False, False, id="no_gas"),
+        pytest.param(0, True, False, 0x80, True, True, id="gas3000"),
+        pytest.param(-1, True, False, 0x80, False, False, id="gas2999"),
+        pytest.param(None, True, False, 0x80, False, False, id="no_gas"),
         pytest.param(
-            GAS_MARGIN, 28, False, 0x40, True, True,
+            GAS_MARGIN, True, False, 0x40, True, True,
             id="overlapping_input_output",
         ),
         pytest.param(
-            GAS_MARGIN, 28, True, 0x61, True, False, id="misaligned_input"
+            GAS_MARGIN, True, True, 0x61, True, False, id="misaligned_input"
         ),
-        pytest.param(GAS_MARGIN, 29, False, 0x80, True, False, id="wrong_v"),
+        pytest.param(
+            GAS_MARGIN, False, False, 0x80, True, False, id="wrong_v"
+        ),
     ],
 )  # fmt: skip
 def test_static_call_ecrecover(
@@ -85,7 +81,7 @@ def test_static_call_ecrecover(
     pre: Alloc,
     fork: Fork,
     gas_offset: int | None,
-    v: int,
+    valid_v: bool,
     misaligned: bool,
     ret_offset: int,
     succeeds: bool,
@@ -105,14 +101,22 @@ def test_static_call_ecrecover(
         if gas_offset is None
         else fork.gas_costs().PRECOMPILE_ECRECOVER + gas_offset
     )
+    # The sender signs the message, as in the fillers, so the recovered
+    # address is the transaction's origin. The signature is sent in its
+    # high-s form, which ecrecover accepts and the fillers used.
+    sender = pre.fund_eoa()
+    v, r, s = sender.sign_digest(MESSAGE_HASH)
+    v, s = 55 - v, SECP256K1N - s
+    assert s > SECP256K1N // 2, "the signature must be sent with a high s"
+
     r_offset = 0x21 if misaligned else 0x40
     input_size = r_offset + 0x40
     code = (
         Op.MSTORE(ret_offset, SENTINEL)
         + Op.MSTORE(0x0, MESSAGE_HASH)
-        + Op.MSTORE(0x20, v)
-        + Op.MSTORE(r_offset, SIGNATURE_R)
-        + Op.MSTORE(r_offset + 0x20, SIGNATURE_S)
+        + Op.MSTORE(0x20, v if valid_v else INVALID_V)
+        + Op.MSTORE(r_offset, r)
+        + Op.MSTORE(r_offset + 0x20, s)
         + Op.SSTORE(
             SUCCESS_SLOT,
             Op.STATICCALL(
@@ -124,15 +128,15 @@ def test_static_call_ecrecover(
             ),
         )
         + Op.SSTORE(OUTPUT_SLOT, Op.MLOAD(ret_offset))
-        + Op.SSTORE(RECOVERED_SLOT, Op.EQ(SIGNER, Op.MLOAD(ret_offset)))
+        + Op.SSTORE(RECOVERED_SLOT, Op.EQ(Op.ORIGIN, Op.MLOAD(ret_offset)))
         + Op.SSTORE(MSIZE_SLOT, Op.MSIZE)
         + Op.STOP
     )
     contract = pre.deploy_contract(code=code)
 
-    tx = Transaction(sender=pre.fund_eoa(), to=contract)
+    tx = Transaction(sender=sender, to=contract)
 
-    output = SIGNER if recovers else SENTINEL
+    output = sender if recovers else SENTINEL
     memory_size = (max(input_size, ret_offset + 0x20) + 31) // 32 * 32
     post = {
         contract: Account(
