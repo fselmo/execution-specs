@@ -13,6 +13,9 @@ import pytest
 from execution_testing import (
     Account,
     Alloc,
+    BalAccountExpectation,
+    BalBalanceChange,
+    BlockAccessListExpectation,
     Environment,
     Fork,
     Frame,
@@ -212,6 +215,69 @@ def test_payer_balance_covers_max_cost(
             ),
             payer: payer_post,
         },
+    )
+
+
+def test_payer_left_with_nothing(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+) -> None:
+    """
+    Have an EOA payer hold exactly `max_cost` and get nothing back: a
+    priority fee the budget cannot pay in full takes all that the base
+    fee leaves of the escrow as the tip. The payer, with no nonce, no
+    code and no balance, no longer exists.
+    """
+    sender = pre.fund_eoa()
+    payer = pre.fund_eoa(amount=0)
+    frames = [
+        Frame.proof(sender),
+        Frame.proof(payer),
+        Frame.verify(flags=Spec.APPROVE_EXECUTION),
+        Frame.verify(flags=Spec.APPROVE_PAYMENT, target=payer),
+    ]
+    # A budget with no headroom, and a tip per gas of the whole of it.
+    max_fee = fee_budget(fork, sender, frames).required_max_fee
+    priority_fee = max_fee
+    max_cost = fee_budget(
+        fork,
+        sender,
+        frames,
+        max_priority_fee_per_gas=priority_fee,
+        max_fee=max_fee,
+    ).max_cost
+    assert max_cost == max_fee
+    pre.fund_address(payer, max_cost)
+
+    tx = Transaction(
+        sender=sender,
+        frames=frames,
+        max_fee=max_fee,
+        max_priority_fee_per_gas=priority_fee,
+    ).resolve_frames(fork, payer=payer)
+    base_fee_paid = tx.frame_settlement(fork).payer_gas_used() * BASE_FEE
+    assert 0 < base_fee_paid < max_cost
+
+    env = Environment(base_fee_per_gas=BASE_FEE)
+    state_test(
+        env=env,
+        pre=pre,
+        tx=tx,
+        post={
+            sender: Account(nonce_change=1, balance_change=0),
+            payer: Account.NONEXISTENT,
+            env.fee_recipient: Account(balance=max_cost - base_fee_paid),
+        },
+        expected_block_access_list=BlockAccessListExpectation(
+            account_expectations={
+                payer: BalAccountExpectation(
+                    balance_changes=[
+                        BalBalanceChange(block_access_index=1, post_balance=0)
+                    ],
+                )
+            }
+        ),
     )
 
 
