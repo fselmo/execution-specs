@@ -21,6 +21,7 @@ from execution_testing import (
 
 from .helpers import (
     BUILDER_POP_DOMAIN,
+    VERIFY_SELECTOR,
     encode_verifier_calldata,
     verifier_calldata,
     wrong_chain_request,
@@ -46,10 +47,11 @@ def test_leanxmss_verifier_direct_call(
     ID, wrong PoP domain, target digit-sum below or above 160 with a matching
     Merkle root, and a root comparison bit-0 mismatch with digit-sum 160)
     return 32-byte 0; any non-canonical ABI framing (unpadded 2,588 B,
-    trailing zero byte 2,597 B, truncated calldata, non-zero ABI padding at
-    both ends of pk/message/sig, non-canonical dynamic offsets or wrong/zero
-    lengths at both ends of each word, wrong selector, or non-zero callvalue)
-    reverts with empty return data.
+    trailing zero byte 2,597 B, 256 or 65,536 trailing zero bytes, truncated
+    calldata, non-zero ABI padding at both ends of pk/message/sig,
+    non-canonical dynamic offsets or wrong/zero lengths at both ends of each
+    word, a selector wrong in any one byte, or non-zero callvalue) reverts
+    with empty return data.
     """
     val_request = ValidatorPQRegistrationRequest.from_index(1)
     bld_request = BuilderPQRegistrationRequest.from_index(1)
@@ -182,6 +184,14 @@ def test_leanxmss_verifier_direct_call(
             (flip_byte(valid_padded, i), 0, 0xFF, 0, 0, 0xFF)
             for i in (4, 0x24, 0x44, 0x64, 0xC4, 0x124, 0xC3, 0x123, 2588)
         ),
+        # The rest of the selector.
+        *(
+            (flip_byte(valid_padded, i), 0, 0xFF, 0, 0, 0xFF)
+            for i in range(1, len(VERIFY_SELECTOR))
+        ),
+        # Sizes equal to 2,596 in their low byte and low two bytes.
+        (valid_padded + bytes(256), 0, 0xFF, 0, 0, 0xFF),
+        (valid_padded + bytes(65536), 0, 0xFF, 0, 0, 0xFF),
     )
     code = Bytecode()
     calldata_offset = 0
@@ -215,13 +225,18 @@ def test_leanxmss_verifier_direct_call(
         )
         calldata_offset += len(payload)
     caller = pre.deploy_contract(code, balance=1, storage=storage.canary())
+    # Calldata reads as zero past its end, so the last payload's 65,536 zeros
+    # stay out of the transaction: sent in full, they would lift the calldata
+    # floor above the gas the calls use, and the fixture would stop showing it.
+    data = b"".join(payload for payload, *_ in cases[:-1]) + valid_padded
+    assert data + bytes(65536) == b"".join(payload for payload, *_ in cases)
 
     state_test(
         pre=pre,
         tx=Transaction(
             sender=pre.fund_eoa(),
             to=caller,
-            data=b"".join(payload for payload, *_ in cases),
+            data=data,
         ),
         post={caller: Account(storage=storage, balance=1)},
     )
