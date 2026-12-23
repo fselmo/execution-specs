@@ -693,7 +693,7 @@ def test_validator_consolidation_rejected(
         rejected_value = 1
     elif case == "nonzero_value_1_eth":
         rejected = cons_data
-        rejected_value = REJECTED_ETH_VALUES[-1]
+        rejected_value = 10**18
     elif case == "non_zero_prefix_first_byte":
         rejected = flip_cons(48)
     elif case == "non_zero_prefix_middle_byte":
