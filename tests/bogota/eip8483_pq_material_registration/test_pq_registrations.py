@@ -22,6 +22,9 @@ from execution_testing import (
     EIPChecklist,
     Environment,
     Fork,
+    Frame,
+    FrameMode,
+    FrameOutcome,
     Header,
     Op,
     ParameterSet,
@@ -39,6 +42,7 @@ from execution_testing import (
 )
 
 from ...amsterdam.eip7708_eth_transfer_logs.spec import transfer_log
+from ..eip8141_frame_transactions.spec import Spec as FrameSpec
 from .helpers import (
     PQ_REQUEST_CLASSES,
     REJECTED_ETH_VALUES,
@@ -1380,6 +1384,139 @@ def test_delegatecall_and_callcode_exact_record(
             relay_addr: Account(balance=value, storage=relay_storage),
             predeploy: Account(balance=0, storage={}),
         },
+    )
+
+
+@pytest.mark.parametrize(
+    "request_factory",
+    [
+        pytest.param(
+            ValidatorPQRegistrationRequest.from_index,
+            id="validator_registration",
+        ),
+        pytest.param(
+            ValidatorPQRegistrationRequest.consolidation_from_index,
+            id="validator_consolidation",
+        ),
+        pytest.param(
+            BuilderPQRegistrationRequest.from_index,
+            id="builder_registration",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "calls",
+    [
+        pytest.param([(FrameMode.DEFAULT, 0)], id="default_frame"),
+        pytest.param([(FrameMode.SENDER, 0)], id="sender_frame"),
+        *(
+            pytest.param(
+                [(FrameMode.SENDER, value)],
+                id=f"sender_frame_with_{value}_wei",
+            )
+            for value in REJECTED_ETH_VALUES
+        ),
+        pytest.param(
+            [(FrameMode.SENDER, 0), (FrameMode.DEFAULT, 0)],
+            id="sender_then_default_frame",
+        ),
+    ],
+)
+def test_registration_from_frame_transaction(
+    blockchain_test: BlockchainTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    request_factory: Callable[[int], QueuedSystemContractRequest],
+    calls: list[tuple[FrameMode, int]],
+) -> None:
+    """
+    A frame that calls the predeploy queues a record whose source is the
+    frame's caller, whatever frame ran before it: the frame entry point for
+    a `DEFAULT` frame, which cannot carry value, and the sender for a
+    `SENDER` frame. A `SENDER` frame that carries value is rejected like any
+    other call with value.
+    """
+    sender = pre.fund_eoa()
+    predeploy = request_factory(0).system_contract_address
+    slot_state_gas = Op.SSTORE(
+        original_value=0, current_value=0, new_value=1
+    ).state_cost(fork)
+    # What the predeploy runs to reject a value: the caller is not the system
+    # address, the value is not zero, revert.
+    value_guard = (
+        Op.CALLER
+        + Op.PUSH20[Spec.SYSTEM_ADDRESS]
+        + Op.EQ
+        + Op.PUSH2[0]
+        + Op.JUMPI
+        + Op.CALLVALUE
+        + Op.PUSH2[0]
+        + Op.JUMPI
+        + Op.JUMPDEST
+        + Op.PUSH0
+        + Op.PUSH0
+        + Op.REVERT
+    )
+
+    frames = [Frame.verify()]
+    queued: list[QueuedSystemContractRequest] = []
+    stored: dict[int, int] = {}
+    for index, (mode, value) in enumerate(calls):
+        request = request_factory(index)
+        if mode == FrameMode.DEFAULT:
+            source = FrameSpec.ENTRY_POINT
+        elif mode == FrameMode.SENDER:
+            source = sender
+        else:
+            raise ValueError(f"unhandled frame mode {mode}")
+        if value != 0:
+            frames.append(
+                Frame(
+                    mode=mode,
+                    target=predeploy,
+                    value=value,
+                    data=request.calldata,
+                    outcome=FrameOutcome.REVERT,
+                    code=value_guard,
+                )
+            )
+            continue
+        record = request.with_source_address(source)
+        record_slots = record_storage(record, len(queued))
+        # Every non-zero word of a record is a slot first set from zero, as
+        # is the queue's tail slot on the first record.
+        new_slots = sum(word != 0 for word in record_slots.values())
+        if not queued:
+            new_slots += 1
+        frames.append(
+            Frame(
+                mode=mode,
+                target=predeploy,
+                data=request.calldata,
+                gas_limit=REGISTRATION_GAS_BOUND,
+                state_gas_limit=new_slots * slot_state_gas,
+                # The framework does not price the predeploy's code.
+                pin_gas=False,
+                state_gas_used=new_slots * slot_state_gas,
+                logs=registration_logs(predeploy, record),
+            )
+        )
+        queued.append(record)
+        stored |= record_slots
+
+    blockchain_test(
+        pre=pre,
+        blocks=[
+            Block(
+                txs=[
+                    Transaction(sender=sender, frames=frames).resolve_frames(
+                        fork
+                    )
+                ],
+                header_verify=Header(requests_hash=Requests(*queued)),
+            )
+        ],
+        post={predeploy: Account(balance=0, storage=stored)},
     )
 
 
