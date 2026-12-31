@@ -11,6 +11,7 @@ from execution_testing import (
     Alloc,
     BuilderPQRegistrationRequest,
     Bytecode,
+    Fork,
     Op,
     QueuedSystemContractRequest,
     Storage,
@@ -18,6 +19,7 @@ from execution_testing import (
     ValidatorPQRegistrationRequest,
     keccak256,
 )
+from execution_testing.forks import get_forks
 
 PQRequest = ValidatorPQRegistrationRequest | BuilderPQRegistrationRequest
 """Either PQ registration request instance."""
@@ -63,6 +65,11 @@ FACTORY_DEPLOYMENT_NAMES: dict[PQRequestClass, str] = {
     BuilderPQRegistrationRequest: "builder_pq_registration",
 }
 """The prefix of each predeploy's `*_factory_deploy.json` file."""
+
+
+def activation_fork() -> Fork:
+    """Return the fork that activates EIP-8483."""
+    return next(fork for fork in get_forks() if fork.is_eip_enabled(8483))
 
 
 def pop_domain(request_class: PQRequestClass) -> bytes:

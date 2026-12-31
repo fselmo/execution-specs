@@ -30,6 +30,7 @@ from execution_testing import (
     Requests,
     Storage,
     Transaction,
+    TransactionReceipt,
     TransitionFork,
     ValidatorPQRegistrationRequest,
     compute_create2_address,
@@ -40,9 +41,14 @@ from execution_testing.forks import Bogota
 
 from .helpers import (
     PQ_REQUEST_CLASSES,
+    REJECTED_ETH_VALUES,
+    activation_fork,
     factory_deployment_path,
     leanxmss_verifier_factory_deployment_path,
+    queue_storage,
     record_storage,
+    registration_logs,
+    wrong_chain_request,
 )
 from .spec import Spec, ref_spec_8483
 
@@ -542,5 +548,87 @@ def test_deployment_over_deployed_contract(
                 storage=first_record_storage(records, contract),
             ),
             deployment.factory: Account(nonce_change=0, balance_change=0),
+        },
+    )
+
+
+@pytest.mark.valid_at("Osaka")
+@pytest.mark.pre_alloc_mutable
+def test_deploy_and_queue_under_osaka(
+    blockchain_test: BlockchainTestFiller,
+    pre: Alloc,
+) -> None:
+    """
+    Deploy the contracts and use both queues under Osaka's rules, since they
+    can be deployed long before the fork that activates them. No system call
+    dequeues there, so the requests stay queued.
+    """
+    predeploy_fork = activation_fork()
+    sender = pre.fund_eoa()
+    deployment_txs: list[Transaction] = []
+    for contract in DEPLOYMENT_PATHS:
+        deployment = factory_deployment(contract)
+        # Osaka does not allocate the factory.
+        pre[deployment.factory] = genesis_account(
+            predeploy_fork, deployment.factory
+        )
+        deployment_txs.append(deployment.deploy_transaction(sender))
+
+    request_txs: list[Transaction] = []
+    storage: dict[Address, dict[int, int]] = {Spec.LEANXMSS_VERIFIER: {}}
+    for request_class in PQ_REQUEST_CLASSES:
+        predeploy = request_class.system_contract_address
+        valid = request_class.from_index(0)
+        requests: list[QueuedSystemContractRequest] = [valid]
+        if request_class is ValidatorPQRegistrationRequest:
+            requests.append(
+                ValidatorPQRegistrationRequest.consolidation_from_index(1)
+            )
+        records = [request.with_source_address(sender) for request in requests]
+        storage[predeploy] = queue_storage(records)
+        for record in records:
+            request_txs.append(
+                Transaction(
+                    sender=sender,
+                    to=predeploy,
+                    data=record.calldata,
+                    expected_receipt=TransactionReceipt(
+                        status=1, logs=registration_logs(predeploy, record)
+                    ),
+                )
+            )
+        rejected_calls: list[tuple[int, bytes]] = [
+            (0, b""),
+            (0, wrong_chain_request(request_class).calldata),
+            *((value, valid.calldata) for value in REJECTED_ETH_VALUES),
+        ]
+        for value, data in rejected_calls:
+            request_txs.append(
+                Transaction(
+                    sender=sender,
+                    to=predeploy,
+                    value=value,
+                    data=data,
+                    expected_receipt=TransactionReceipt(status=0, logs=[]),
+                )
+            )
+
+    blockchain_test(
+        pre=pre,
+        blocks=[
+            Block(txs=deployment_txs),
+            Block(
+                txs=request_txs,
+                header_verify=Header(requests_hash=Requests()),
+            ),
+        ],
+        post={
+            contract: Account(
+                nonce=1,
+                balance=0,
+                code=genesis_account(predeploy_fork, contract).code,
+                storage=storage[contract],
+            )
+            for contract in DEPLOYMENT_PATHS
         },
     )
