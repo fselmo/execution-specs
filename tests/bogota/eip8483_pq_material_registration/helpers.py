@@ -43,8 +43,9 @@ VERIFY_SELECTOR = bytes(keccak256(b"verify(bytes,bytes,bytes)"))[:4]
 VERIFIER_CALLDATA_SIZE = 2596
 """Canonical ABI-padded calldata size sent to the standalone verifier."""
 
-# Non-zero ETH values rejected by both predeploys.
-REJECTED_ETH_VALUES: tuple[int, ...] = (1, 10**18)
+# Non-zero ETH values rejected by both predeploys. A check that reads only the
+# low 64 bits takes `2**64` for zero.
+REJECTED_ETH_VALUES: tuple[int, ...] = (1, 10**18, 2**64)
 
 PQ_REQUEST_CLASSES: tuple[PQRequestClass, ...] = (
     ValidatorPQRegistrationRequest,
