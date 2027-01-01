@@ -1730,6 +1730,7 @@ class Heze(
     HezeEIPs,
     Amsterdam,
     deployed=False,
+    ruleset_name="HEGOTA",
 ):
     """Heze fork."""
 
